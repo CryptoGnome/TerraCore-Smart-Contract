@@ -24,7 +24,7 @@
       "ws": "^8.21.0",
       "form-data@3": "^3.0.5",
       "ip-address": "^10.7.4",
-      "follow-redirects": "^1.16.1"
+      "follow-redirects": "^1.16.2"
     }
   },
   "dependencies": {
