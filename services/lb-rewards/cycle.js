@@ -181,6 +181,53 @@ async function sendHive(to, amount, memo) {
     });
 }
 
+async function isHeContractPaused(contractName) {
+    return await retryWithBackoff(async () => {
+        if (!node) node = await findNode();
+        validateNode(node, 'isHeContractPaused');
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 8000);
+        let response;
+        try {
+            response = await fetch(`${node.replace(/\/+$/, '')}/contracts`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ jsonrpc: '2.0', method: 'getContract', params: { name: contractName }, id: 1 }),
+                signal: controller.signal,
+            });
+        } finally {
+            clearTimeout(timeoutId);
+        }
+        const data = await response.json();
+        const code = data?.result?.code;
+        if (typeof code !== 'string' || !code.length) {
+            throw new Error(`Invalid getContract response for ${contractName} from ${node}`);
+        }
+        return /["']market paused["']/i.test(code);
+    }, {
+        maxAttempts: 2,
+        initialDelay: 1500,
+        functionName: `isHeContractPaused(${contractName})`,
+    }).catch(err => {
+        console.warn(`[HE Pause Check] Failed to inspect ${contractName} contract (${err.message}) — failing closed`);
+        return true;
+    });
+}
+
+async function isKeychainSwapAvailable() {
+    try {
+        const response = await fetchWithTimeout('https://swap.hive-keychain.com/server/status', 8000);
+        if (!response.ok) return false;
+        const data = await response.json();
+        const status = data?.result;
+        if (!status || status.isMaintenanceOn || status.isServerStopped) return false;
+        return true;
+    } catch (err) {
+        console.warn(`[Keychain Swap Check] Status check failed (${err.message}) — assuming unavailable`);
+        return false;
+    }
+}
+
 async function withdrawSwapHive() {
     return await retryWithBackoff(async () => {
         console.log('Processing SWAP.HIVE');
@@ -189,6 +236,10 @@ async function withdrawSwapHive() {
         console.log('Current SWAP.HIVE Balance: ' + parsedAmount);
 
         if (parsedAmount > 1) {
+            if (await isHeContractPaused('marketpools')) {
+                console.log('[SWAP.HIVE] Hive Engine marketpools contract is paused — deferring swap and withdrawal');
+                return;
+            }
             let halfAmount = (parsedAmount / 2).toFixed(3);
             await swapTokens(parseFloat(halfAmount));
             await sleep(30000);
@@ -249,14 +300,23 @@ async function distributeRevenue() {
         const balance = parseFloat(hive_balance);
 
         if (balance > 10) {
+            if (await isHeContractPaused('marketpools')) {
+                console.log('[Revenue] Hive Engine marketpools contract is paused — deferring revenue distribution to preserve SCRAP buyback');
+                return;
+            }
+            if (!(await isKeychainSwapAvailable())) {
+                console.log('[Revenue] Keychain Swap is unavailable — deferring revenue distribution to preserve SCRAP buyback');
+                return;
+            }
+
             const swapAmount = balance * 0.5;
             try {
                 await swap_keychain_hive(swapAmount.toFixed(3), 'HIVE', 'SCRAP', 'terracore');
                 await sleep(60000);
             } catch (err) {
                 console.error(`Keychain swap failed: ${err.message}`);
-                console.log('Continuing with revenue distribution despite swap failure');
-                await sleep(5000);
+                console.log('[Revenue] Deferring revenue distribution to preserve SCRAP buyback');
+                return;
             }
 
             const hive_balance_after = await checkBalance();
@@ -288,11 +348,17 @@ async function swap_keychain_hive(amount, symbol, symbol2, account) {
             headers: { 'Content-Type': 'application/json' },
         });
         console.log(data);
+        if (data.error || !Array.isArray(data.result) || data.result.length === 0) {
+            throw new Error(data.error?.message || 'Invalid swap estimate from Keychain Swap');
+        }
         const data2 = await fetchWithJson('https://swap.hive-keychain.com/token-swap/estimate/save', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ slipperage: 15, steps: data.result, startToken: symbol, endToken: symbol2, amount: fixedAmount, username: account }),
         });
+        if (data2.error || !data2.result?.estimateId) {
+            throw new Error(data2.error?.message || 'Missing estimateId from Keychain Swap');
+        }
         return new Promise((resolve, reject) => {
             ctx.hive.broadcast.transfer(ctx.wif, account, 'keychain.swap', `${fixedAmount} HIVE`, data2.result.estimateId, function (err, result) {
                 if (err) { console.error('Error swapping HIVE:', err); reject(err); }
@@ -405,6 +471,10 @@ async function manageFlux() {
         console.log('Current FLUX Balance: ' + flux);
 
         if (flux > 5) {
+            if (await isHeContractPaused('market')) {
+                console.log('[FLUX] Hive Engine market contract is paused — deferring FLUX burn and sell orders');
+                return;
+            }
             const burn = flux * 0.25;
             await transfer('null', burn, 'terracore');
 
