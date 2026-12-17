@@ -4,6 +4,130 @@ const { bossFight, getExpectedFluxCost } = require('./boss');
 const { startQuest } = require('./quests');
 const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
+const { fromRawAmount } = require('../../../shared/hivedex');
+
+async function handleHiveDexEvent(ev) {
+    if (!ev || !ev.kind || !ev.details) return;
+
+    const details = ev.details;
+    const symbol = details.symbol;
+    if (symbol !== 'SCRAP' && symbol !== 'FLUX') return;
+    if (!details.amount) return;
+
+    const from = ev.actor;
+    const dedupId = `${ev.tx_id}-${ev.op_index}`;
+    const quantity = fromRawAmount(details.amount, 8);
+
+    // SCRAP burned → stat upgrades, crate buys, or quest starts
+    if (ev.kind === 'token.burned' && symbol === 'SCRAP') {
+        const hashStore = typeof details.memo === 'string' ? details.memo : '';
+        if (!hashStore) return;
+        const event = hashStore.split('-')[0];
+
+        if      (event == 'terracore_engineering') { console.log(`[HiveDEX] engineering: ${from} (${quantity} SCRAP)`); await sendTransaction(from, quantity, 'engineering', hashStore, dedupId); }
+        else if (event == 'terracore_damage')      { console.log(`[HiveDEX] damage: ${from} (${quantity} SCRAP)`);      await sendTransaction(from, quantity, 'damage',      hashStore, dedupId); }
+        else if (event == 'terracore_defense')     { console.log(`[HiveDEX] defense: ${from} (${quantity} SCRAP)`);     await sendTransaction(from, quantity, 'defense',     hashStore, dedupId); }
+        else if (event == 'terracore_contribute')  { console.log(`[HiveDEX] contribute: ${from} (${quantity} SCRAP)`);  await sendTransaction(from, quantity, 'contribute',  hashStore, dedupId); }
+        else if (event == 'tm_buy_crate') {
+            console.log(`[HiveDEX] buy-crate: ${from} (${quantity} SCRAP)`);
+            await sendTransaction(from, quantity, 'buy_crate', hashStore, dedupId);
+        } else if (event == 'terracore_quest_start') {
+            const memoParts = hashStore.split('-');
+            const questType = memoParts[1];
+            const tier = parseInt(memoParts[2], 10);
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate quest-start skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            console.log(`[HiveDEX] quest-start: ${from} type=${questType} tier=${tier} (${quantity} SCRAP)`);
+            startQuest(from, questType, tier, quantity)
+                .then(result => {
+                    if (!result) console.warn(`[HiveDEX] quest-start failed for ${from}`);
+                })
+                .catch(err => logError('HE_QUEST_START_FAIL', err, { fn: 'startQuest', username: from, service: 'HE' }));
+        } else {
+            console.log('[HiveDEX] Unknown SCRAP burn event: ' + event);
+        }
+        return;
+    }
+
+    // FLUX burned → boss fight
+    if (ev.kind === 'token.burned' && symbol === 'FLUX') {
+        const rawMemo = details.memo;
+        if (!rawMemo) return;
+
+        let memoObj = null;
+        if (typeof rawMemo === 'object') {
+            memoObj = rawMemo;
+        } else if (typeof rawMemo === 'string') {
+            if (!rawMemo.includes('terracore_boss_fight-')) return;
+            try {
+                memoObj = JSON.parse(rawMemo);
+            } catch (err) {
+                logError('HE_HANDLER_FLUX_PARSE', err, { fn: 'handleHiveDexEvent', service: 'HE' });
+                return;
+            }
+        } else {
+            return;
+        }
+
+        try {
+            const memoHash = memoObj && typeof memoObj.hash === 'string' ? memoObj.hash.split('-')[0] : null;
+            if (memoHash == 'terracore_boss_fight') {
+                const { hash, planet } = memoObj;
+                const qtyNum = parseFloat(quantity);
+                const expectedFlux = await getExpectedFluxCost(planet);
+                console.log(`[HiveDEX] boss-fight: ${from} → ${planet} (${qtyNum} FLUX)`);
+
+                if (expectedFlux !== null && expectedFlux == qtyNum) {
+                    const dedupKey = dedupId || hash;
+                    if (await checkHash(dedupKey)) {
+                        console.warn(`[HiveDEX] duplicate boss-fight skipped: trxId=${dedupKey} user=${from}`);
+                        return;
+                    }
+                    // Store key before fight to prevent replay
+                    await storeHash(hash, from, qtyNum, dedupKey);
+                    bossFight(from, planet, hash)
+                        .then(result => {
+                            console.log(`[HiveDEX] boss-fight result: ${from} → ${planet}:`, result);
+                        })
+                        .catch(err => logError('HE_BOSS_FIGHT_FAIL', err, { fn: 'bossFight', username: from, service: 'HE' }));
+                }
+            }
+        } catch (err) {
+            logError('HE_HANDLER_FLUX_PARSE', err, { fn: 'handleHiveDexEvent', service: 'HE' });
+        }
+        return;
+    }
+
+    // FLUX sent to terracore → item forge
+    if (ev.kind === 'token.transferred' && symbol === 'FLUX' && details.to === 'terracore') {
+        const hashStore = typeof details.memo === 'string' ? details.memo : '';
+        if (hashStore.split('-')[0] == 'terracore_forge') {
+            console.log(`[HiveDEX] forge: ${from} (${quantity} FLUX)`);
+            await sendTransaction(from, quantity, 'forge', hashStore, dedupId);
+        }
+        return;
+    }
+
+    // SCRAP staked → log and notify
+    if (ev.kind === 'token.staked' && symbol === 'SCRAP') {
+        if (await checkHash(dedupId)) {
+            console.warn(`[HiveDEX] duplicate stake skipped: trxId=${dedupId} user=${from}`);
+            return;
+        }
+        const recipient = details.to || from;
+        // Keep "stake" in `hash` so terracore-api's daily staked stats (`hash.includes("stake")`) stay accurate.
+        const hashStore = (typeof details.memo === 'string' && details.memo.includes('stake'))
+            ? details.memo
+            : `terracore_stake-${dedupId}`;
+        console.log(`[HiveDEX] stake: ${from} → ${recipient} (${quantity} SCRAP)`);
+        webhook('New Stake', recipient + ' has staked ' + quantity + ' SCRAP', '#FFA500');
+        await storeHash(hashStore, recipient, quantity, dedupId);
+    }
+}
 
 async function handleTransaction(transaction) {
     if (transaction['contract'] != 'tokens') return;
@@ -133,4 +257,4 @@ async function handleTransaction(transaction) {
     }
 }
 
-module.exports = { handleTransaction };
+module.exports = { handleHiveDexEvent, handleTransaction };

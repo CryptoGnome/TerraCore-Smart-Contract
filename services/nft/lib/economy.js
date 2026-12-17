@@ -1,23 +1,22 @@
 const { MongoTopologyClosedError } = require('mongodb');
 const ctx = require('../context');
 const { webhook3 } = require('./webhooks');
+const { issueToken } = require('../../../shared/hivedex');
 
 async function mintFLUX(username, value) {
     try {
-        let qty = value.toFixed(8);
-        var data = {
-            contractName: 'tokens',
-            contractAction: 'issue',
-            contractPayload: {
-                symbol: 'FLUX',
-                to: username,
-                quantity: qty.toString(),
-                memo: 'terracore_salvage_flux'
-            }
-        };
-
-        const result = await ctx.hive.broadcast.customJsonAsync(ctx.wif2, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(data));
-        if (result.id) {
+        const qty = value.toFixed(8);
+        const result = await issueToken({
+            hive: ctx.hive,
+            wif: ctx.wif2,
+            account: 'terracore',
+            symbol: 'FLUX',
+            to: username,
+            amount: qty,
+            memo: 'terracore_salvage_flux',
+            precision: 8,
+        });
+        if (result && result.id) {
             console.log("Minted " + qty + " FLUX for user: " + username);
             return true;
         } else {

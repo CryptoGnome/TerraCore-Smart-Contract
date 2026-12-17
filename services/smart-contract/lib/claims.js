@@ -2,6 +2,7 @@ const { MongoTopologyClosedError } = require('mongodb');
 const ctx = require('../context');
 const { webhook } = require('./webhooks');
 const { computeCurrentScrap } = require('../../../shared/mining');
+const { issueToken, toRawAmount } = require('../../../shared/hivedex');
 
 async function storeClaim(username, qty, status = 'success') {
     try {
@@ -51,6 +52,11 @@ async function claim(username) {
         const currentScrap = computeCurrentScrap(user);
         const qty = currentScrap.toFixed(8);
 
+        if (!Number.isFinite(currentScrap) || currentScrap <= 0 || toRawAmount(qty, 8) === '0') {
+            console.log('[SC] claim: zero SCRAP to claim for ' + username);
+            return true;
+        }
+
         // Atomic reserve: decrement claims and lock lastPayout BEFORE broadcasting.
         // A concurrent claim will fail this update because lastPayout will already be now.
         const now = Date.now();
@@ -66,13 +72,16 @@ async function claim(username) {
             return true;
         }
 
-        const data = {
-            contractName: 'tokens',
-            contractAction: 'issue',
-            contractPayload: { symbol: 'SCRAP', to: username, quantity: qty.toString(), memo: 'terracore_claim_mint' }
-        };
-
-        const claimSuccess = await ctx.hive.broadcast.customJsonAsync(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(data));
+        const claimSuccess = await issueToken({
+            hive: ctx.hive,
+            wif: ctx.wif,
+            account: 'terracore',
+            symbol: 'SCRAP',
+            to: username,
+            amount: qty,
+            memo: 'terracore_claim_mint',
+            precision: 8,
+        });
 
         if (!claimSuccess) {
             // Revert the atomic reserve so the player can retry

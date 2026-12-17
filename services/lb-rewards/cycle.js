@@ -1,11 +1,29 @@
-const fetch = require('node-fetch');
 const ctx = require('./context');
-const { findNode, validateNode, fetchWithTimeout } = require('../../shared/he-node');
 const { sleep, retryWithBackoff } = require('../../shared/retry');
 const { logError } = require('../../shared/error-logger');
+const {
+    getStatus,
+    getBalance,
+    getMarkets,
+    burnToken,
+    chunkTransferMany,
+    broadcastOp,
+    createSellOrder,
+    toRawAmount,
+} = require('../../shared/hivedex');
 var seedrandom = require('seedrandom');
 
-var node;
+const FLUX_ORDER_EXPIRY_BLOCKS = 201600; // ~7 days at 28,800 Hive blocks/day
+
+async function fetchWithTimeout(url, timeoutMs = 10000, options = {}) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+        return await fetch(url, { ...options, signal: controller.signal });
+    } finally {
+        clearTimeout(timeoutId);
+    }
+}
 
 const TIER_BASE_COST  = { 1: 10,  2: 50,  3: 235,  4: 985,  5: 4010 };
 const TIER_DURATION   = { 1: 1,   2: 4,   3: 12,   4: 24,   5: 48   };
@@ -37,52 +55,18 @@ async function ensureMongoConnection() {
     }
 }
 
-async function distributeRewards(user) {
-    if (!Number.isFinite(user.calculatedReward) || user.calculatedReward <= 0) {
-        console.warn(`[LB] skipping invalid reward for ${user.username}: ${user.calculatedReward}`);
-        return;
-    }
-    var reward = user.calculatedReward.toFixed(8);
-    console.log('Distributing ' + reward + ' to ' + user.username);
-    try {
-        var data = {
-            contractName: 'tokens',
-            contractAction: 'transfer',
-            contractPayload: { symbol: 'SCRAP', to: user.username, quantity: reward, memo: 'terracore_reward' },
-        };
-        await ctx.hive.broadcast.customJsonAsync(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(data));
-    } catch (err) {
-        console.log(err);
-    }
-}
-
 async function fetchScrapBalance() {
-    return await retryWithBackoff(async () => {
-        if (!node) node = await findNode();
-        validateNode(node, 'fetchScrapBalance');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        let response;
-        try {
-            response = await fetch(node + '/contracts', {
-                method: 'POST',
-                headers: { 'Content-type': 'application/json' },
-                body: JSON.stringify({ jsonrpc: '2.0', method: 'find', params: { contract: 'tokens', table: 'balances', query: { account: 'terracore', symbol: 'SCRAP' } }, id: 1 }),
-                signal: controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-        const data = await response.json();
-        if (!data.result) throw new Error('Invalid response from Hive Engine');
-        return data.result.length > 0 ? parseFloat(data.result[0].balance) : 0;
-    }, { maxAttempts: 3, initialDelay: 2000, functionName: 'fetchScrapBalance' });
+    return await retryWithBackoff(
+        () => getBalance('terracore', 'SCRAP'),
+        { maxAttempts: 3, initialDelay: 2000, functionName: 'fetchScrapBalance' }
+    );
 }
 
 async function getRewards() {
     return await retryWithBackoff(async () => {
         await ensureMongoConnection();
         const response = await fetchWithTimeout('https://api.terracoregame.com/leaderboard', 10000);
+        if (!response.ok) throw new Error(`Leaderboard API HTTP ${response.status}`);
         const json = await response.json();
 
         const db = ctx.client.db('terracore');
@@ -125,33 +109,76 @@ async function getRewards() {
         }
 
         console.log(`Processing rewards for ${json.length} players... Pool: ${pool.toFixed(8)} SCRAP`);
+        const playersCol = db.collection('players');
+        const eligible = [];
+
+        for (let i = 0; i < json.length; i++) {
+            const entry = json[i];
+            if (!entry || !entry.username || entry.username === 'null' || entry.username === 'terracore') {
+                continue;
+            }
+            if (!Number.isFinite(entry.calculatedReward) || entry.calculatedReward <= 0) {
+                console.warn(`[LB] skipping invalid reward for ${entry.username}: ${entry.calculatedReward}`);
+                continue;
+            }
+            const rawAmount = toRawAmount(entry.calculatedReward.toFixed(8), 8);
+            if (BigInt(rawAmount) <= 0n) {
+                continue;
+            }
+
+            const player = await playersCol.findOne({ username: entry.username });
+            if (!player) {
+                console.log(`Player ${entry.username} not found in database`);
+                continue;
+            }
+            if (player.lastRewardTime && player.lastRewardTime >= rewardTime) {
+                console.log('Player ' + entry.username + ' already received rewards');
+                continue;
+            }
+
+            eligible.push([entry.username, rawAmount]);
+        }
+
         let successCount = 0;
         let errorCount = 0;
 
-        for (let i = 0; i < json.length; i++) {
-            try {
-                const collection = db.collection('players');
-                const player = await collection.findOne({ username: json[i].username });
-                if (!player) {
-                    console.log(`Player ${json[i].username} not found in database`);
-                    continue;
+        if (eligible.length === 0) {
+            console.log('[LB] No eligible players to pay this cycle');
+        } else {
+            const chunks = chunkTransferMany({
+                symbol: 'SCRAP',
+                recipients: eligible,
+                memo: 'terracore_reward',
+                isRaw: true,
+            });
+            console.log(`[LB] Broadcasting ${eligible.length} SCRAP rewards in ${chunks.length} HiveDEX transfer_many tx(s)`);
+
+            for (let c = 0; c < chunks.length; c++) {
+                const payload = chunks[c];
+                try {
+                    await broadcastOp({ hive: ctx.hive, wif: ctx.wif, account: 'terracore', payload });
+                    const ops = payload.recipients.map(([username]) => ({
+                        updateOne: {
+                            filter: { username },
+                            update: { $set: { lastRewardTime: rewardTime }, $inc: { version: 1 } },
+                        },
+                    }));
+                    await playersCol.bulkWrite(ops, { ordered: false });
+                    successCount += payload.recipients.length;
+                    if (c < chunks.length - 1) await sleep(3000);
+                } catch (err) {
+                    errorCount += payload.recipients.length;
+                    console.error(`[LB] transfer_many chunk ${c + 1}/${chunks.length} failed: ${err.message}`);
                 }
-                if (player.lastRewardTime && player.lastRewardTime >= rewardTime) {
-                    console.log('Player ' + json[i].username + ' already received rewards');
-                    continue;
-                }
-                await distributeRewards(json[i]);
-                await collection.updateOne({ username: json[i].username }, { $set: { lastRewardTime: rewardTime }, $inc: { version: 1 } });
-                successCount++;
-                await sleep(500);
-            } catch (err) {
-                errorCount++;
-                console.error(`Error processing reward for ${json[i].username}: ${err.message}`);
             }
         }
 
-        const newRewardTime = Date.now() + 86400000;
-        await db.collection('stats').updateOne({ date: 'global' }, { $set: { rewardtime: newRewardTime } });
+        if (errorCount === 0) {
+            const newRewardTime = Date.now() + 86400000;
+            await db.collection('stats').updateOne({ date: 'global' }, { $set: { rewardtime: newRewardTime } });
+        } else {
+            console.warn(`[LB] Leaving rewardtime unchanged due to ${errorCount} failed payout(s) so next cycle retries`);
+        }
         console.log(`Leaderboard Rewards Distribution Complete: ${successCount} successful, ${errorCount} errors`);
     }, {
         maxAttempts: 2,
@@ -175,161 +202,56 @@ async function checkBalance() {
 
 async function sendHive(to, amount, memo) {
     console.log('Sending ' + amount + ' HIVE to ' + to);
-    ctx.hive.broadcast.transfer(ctx.wif, 'terracore', to, amount + ' HIVE', memo, function (err, result) {
-        if (err) console.log(err);
-        else console.log(result);
-    });
-}
-
-async function isHeContractPaused(contractName) {
-    return await retryWithBackoff(async () => {
-        if (!node) node = await findNode();
-        validateNode(node, 'isHeContractPaused');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        let response;
-        try {
-            response = await fetch(`${node.replace(/\/+$/, '')}/contracts`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ jsonrpc: '2.0', method: 'getContract', params: { name: contractName }, id: 1 }),
-                signal: controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-        const data = await response.json();
-        const code = data?.result?.code;
-        if (typeof code !== 'string' || !code.length) {
-            throw new Error(`Invalid getContract response for ${contractName} from ${node}`);
-        }
-        return /["']market paused["']/i.test(code);
-    }, {
-        maxAttempts: 2,
-        initialDelay: 1500,
-        functionName: `isHeContractPaused(${contractName})`,
-    }).catch(err => {
-        console.warn(`[HE Pause Check] Failed to inspect ${contractName} contract (${err.message}) — failing closed`);
-        return true;
-    });
-}
-
-async function isKeychainSwapAvailable() {
-    try {
-        const response = await fetchWithTimeout('https://swap.hive-keychain.com/server/status', 8000);
-        if (!response.ok) return false;
-        const data = await response.json();
-        const status = data?.result;
-        if (!status || status.isMaintenanceOn || status.isServerStopped) return false;
-        return true;
-    } catch (err) {
-        console.warn(`[Keychain Swap Check] Status check failed (${err.message}) — assuming unavailable`);
-        return false;
-    }
-}
-
-async function withdrawSwapHive() {
-    return await retryWithBackoff(async () => {
-        console.log('Processing SWAP.HIVE');
-        const amount = await engineBalance('terracore', 'SWAP.HIVE');
-        const parsedAmount = parseFloat(amount.toFixed(3));
-        console.log('Current SWAP.HIVE Balance: ' + parsedAmount);
-
-        if (parsedAmount > 1) {
-            if (await isHeContractPaused('marketpools')) {
-                console.log('[SWAP.HIVE] Hive Engine marketpools contract is paused — deferring swap and withdrawal');
-                return;
-            }
-            let halfAmount = (parsedAmount / 2).toFixed(3);
-            await swapTokens(parseFloat(halfAmount));
-            await sleep(30000);
-
-            halfAmount = (halfAmount - 0.01).toFixed(3);
-            const json = {
-                contractName: 'hivepegged',
-                contractAction: 'withdraw',
-                contractPayload: { quantity: halfAmount },
-            };
-
-            await new Promise((resolve, reject) => {
-                ctx.hive.broadcast.customJson(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(json), function (err, result) {
-                    if (err) { console.error('Withdrawal broadcast error:', err); reject(err); }
-                    else { console.log('Withdrawal successful:', result); resolve(result); }
-                });
-            });
-
-            await sleep(120000);
-            console.log('SWAP.HIVE processing completed successfully');
-        } else {
-            console.log('Not enough SWAP.HIVE to process');
-        }
-    }, {
-        maxAttempts: 3,
-        initialDelay: 2000,
-        functionName: 'withdrawSwapHive',
-    }).catch(err => {
-        logError('LB_SWAP_HIVE_FAIL', err, { fn: 'withdrawSwapHive', service: 'LB' });
-    });
-}
-
-async function swapTokens(amount) {
-    console.log(`Swapping ${amount} SWAP.HIVE for SCRAP`);
-    const amountNumber = parseFloat(amount);
-    if (isNaN(amountNumber)) throw new Error('Invalid amount: ' + amount);
-    const json = {
-        contractName: 'marketpools',
-        contractAction: 'swapTokens',
-        contractPayload: {
-            tokenPair: 'SWAP.HIVE:SCRAP', tokenSymbol: 'SWAP.HIVE',
-            tokenAmount: amountNumber.toFixed(8), tradeType: 'exactInput',
-            maxSlippage: '5.000', beeswap: '3.1.4',
-        },
-    };
     return new Promise((resolve, reject) => {
-        ctx.hive.broadcast.customJson(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(json), function (err, result) {
-            if (err) { console.error('Error swapping tokens:', err); reject(err); }
-            else { console.log('Swap successful:', result); resolve(result); }
+        ctx.hive.broadcast.transfer(ctx.wif, 'terracore', to, amount + ' HIVE', memo, function (err, result) {
+            if (err) {
+                console.log(err);
+                reject(err);
+            } else {
+                console.log(result);
+                resolve(result);
+            }
         });
     });
 }
 
 async function distributeRevenue() {
+    // Gated OFF by default at cutover so HIVE funded into @terracore for HiveDEX token
+    // creation or market-making is never swept unexpectedly.
+    if (process.env.ENABLE_REVENUE_SWEEP !== 'true') {
+        console.log('[Revenue] Revenue sweep disabled (ENABLE_REVENUE_SWEEP !== "true") — skipping');
+        return;
+    }
+
     return await retryWithBackoff(async () => {
         await ensureMongoConnection();
+        const rawReserve = Number(process.env.REVENUE_RESERVE_HIVE || 10);
+        const reserveHive = Number.isFinite(rawReserve) && rawReserve >= 0 ? rawReserve : 10;
+
         const hive_balance = await checkBalance();
         const balance = parseFloat(hive_balance);
+        if (!Number.isFinite(balance)) {
+            throw new Error(`Invalid HIVE balance returned: ${hive_balance}`);
+        }
 
-        if (balance > 10) {
-            if (await isHeContractPaused('marketpools')) {
-                console.log('[Revenue] Hive Engine marketpools contract is paused — deferring revenue distribution to preserve SCRAP buyback');
-                return;
+        const excess = balance - reserveHive;
+        if (excess > 0.002) {
+            // TODO: Add optional HiveDEX SCRAP buyback sweep (e.g. 50% of excess) once
+            // HiveDEX SCRAP liquidity and automated buyback flow are configured.
+            // The legacy Hive Engine keychain.swap buyback has been removed.
+            const gnome = Math.floor(excess * 0.7 * 1000) / 1000;
+            const asgarth = Math.floor(excess * 0.3 * 1000) / 1000;
+
+            if (gnome > 0) {
+                await sendHive('crypt0gnome', gnome.toFixed(3), 'terracore_revenue_distribution');
+                await sleep(3000);
             }
-            if (!(await isKeychainSwapAvailable())) {
-                console.log('[Revenue] Keychain Swap is unavailable — deferring revenue distribution to preserve SCRAP buyback');
-                return;
+            if (asgarth > 0) {
+                await sendHive('asgarth', asgarth.toFixed(3), 'terracore_revenue_distribution');
             }
-
-            const swapAmount = balance * 0.5;
-            try {
-                await swap_keychain_hive(swapAmount.toFixed(3), 'HIVE', 'SCRAP', 'terracore');
-                await sleep(60000);
-            } catch (err) {
-                console.error(`Keychain swap failed: ${err.message}`);
-                console.log('[Revenue] Deferring revenue distribution to preserve SCRAP buyback');
-                return;
-            }
-
-            const hive_balance_after = await checkBalance();
-            const balance_after = parseFloat(hive_balance_after);
-            const gnome = balance_after * 0.7;
-            const asgarth = balance_after * 0.3;
-
-            await sendHive('crypt0gnome', gnome.toFixed(3), 'terracore_revenue_distribution');
-            await sleep(3000);
-            await sendHive('asgarth', asgarth.toFixed(3), 'terracore_revenue_distribution');
-            console.log('Revenue distribution completed successfully');
+            console.log(`Revenue distribution completed (reserve=${reserveHive.toFixed(3)} HIVE, distributed=${(gnome + asgarth).toFixed(3)} HIVE)`);
         } else {
-            console.log('Not enough Hive to distribute');
+            console.log(`[Revenue] HIVE balance ${balance.toFixed(3)} <= reserve ${reserveHive.toFixed(3)} — not enough Hive to distribute`);
         }
     }, {
         maxAttempts: 3,
@@ -340,156 +262,69 @@ async function distributeRevenue() {
     });
 }
 
-async function swap_keychain_hive(amount, symbol, symbol2, account) {
-    try {
-        const fixedAmount = parseFloat(amount).toFixed(3);
-        const data = await fetchWithJson(`https://swap.hive-keychain.com/token-swap/estimate/${symbol}/${symbol2}/${fixedAmount}`, {
-            method: 'GET',
-            headers: { 'Content-Type': 'application/json' },
-        });
-        console.log(data);
-        if (data.error || !Array.isArray(data.result) || data.result.length === 0) {
-            throw new Error(data.error?.message || 'Invalid swap estimate from Keychain Swap');
-        }
-        const data2 = await fetchWithJson('https://swap.hive-keychain.com/token-swap/estimate/save', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ slipperage: 15, steps: data.result, startToken: symbol, endToken: symbol2, amount: fixedAmount, username: account }),
-        });
-        if (data2.error || !data2.result?.estimateId) {
-            throw new Error(data2.error?.message || 'Missing estimateId from Keychain Swap');
-        }
-        return new Promise((resolve, reject) => {
-            ctx.hive.broadcast.transfer(ctx.wif, account, 'keychain.swap', `${fixedAmount} HIVE`, data2.result.estimateId, function (err, result) {
-                if (err) { console.error('Error swapping HIVE:', err); reject(err); }
-                else { console.log('HIVE swap successful:', result); resolve(result); }
-            });
-        });
-    } catch (err) {
-        console.error('Error in swap_keychain_hive:', err);
-        throw err;
-    }
-}
-
-async function fetchWithJson(url, options) {
-    const response = await fetch(url, options);
-    if (!response.ok) throw new Error(`HTTP error! status: ${response.status}`);
-    return await response.json();
-}
-
-async function engineBalance(username, token) {
-    return await retryWithBackoff(async () => {
-        if (!node) node = await findNode();
-        validateNode(node, 'engineBalance');
-        console.log(`engineBalance using node: ${node}`);
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        let response;
-        try {
-            response = await fetch(node + '/contracts', {
-                method: 'POST',
-                headers: { 'Content-type': 'application/json' },
-                body: JSON.stringify({ jsonrpc: '2.0', method: 'find', params: { contract: 'tokens', table: 'balances', query: { account: username, symbol: token } }, id: 1 }),
-                signal: controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-        const data = await response.json();
-        if (!data.result) throw new Error(`Invalid response format from ${node}`);
-        return data.result.length > 0 ? parseFloat(data.result[0].balance) : 0;
-    }, {
-        maxAttempts: 3,
-        initialDelay: 2000,
-        functionName: 'engineBalance',
-    }).catch(err => {
-        console.error(`engineBalance failed after all retries: ${err.message}`);
-        return 0;
-    });
-}
-
-async function transfer(to, amount, account) {
-    const json = {
-        contractName: 'tokens',
-        contractAction: 'transfer',
-        contractPayload: { symbol: 'FLUX', to: to, quantity: amount.toFixed(8).toString(), memo: 'Burn $FLUX' },
-    };
-    ctx.hive.broadcast.customJson(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(json), function () {});
-}
-
-async function place_order(price, quantity, side, symbol) {
-    try {
-        console.log('Placing order for ' + quantity + ' at ' + price);
-        const op = {
-            contractName: 'market',
-            contractAction: side,
-            contractPayload: { symbol: symbol, quantity: quantity.toString(), price: price.toString() },
-        };
-        await ctx.hive.broadcast.customJson(ctx.wif, ['terracore'], [], 'ssc-mainnet-hive', JSON.stringify(op));
-    } catch (err) {
-        console.log(err);
-    }
-}
-
-async function fetch_prices(symbol) {
-    return await retryWithBackoff(async () => {
-        if (!node) {
-            console.error('node is undefined, finding node...');
-            node = await findNode();
-        }
-        validateNode(node, 'fetch_prices');
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 8000);
-        let response;
-        try {
-            response = await fetch(`${node}/contracts`, {
-                method: 'POST',
-                body: JSON.stringify({ jsonrpc: '2.0', method: 'find', params: { contract: 'market', table: 'metrics', query: { symbol: symbol }, limit: 1000, offset: 0, indexes: [] }, id: 6969 }),
-                headers: { 'Content-Type': 'application/json' },
-                signal: controller.signal,
-            });
-        } finally {
-            clearTimeout(timeoutId);
-        }
-        const data = await response.json();
-        if (!data.result || data.result.length === 0) throw new Error(`No price data found for ${symbol}`);
-        const bid = data.result[0].highestBid;
-        const ask = data.result[0].lowestAsk;
-        if (!bid || !ask) throw new Error(`Invalid price data for ${symbol}: bid=${bid}, ask=${ask}`);
-        return { bid: bid, ask: ask };
-    }, {
-        maxAttempts: 3,
-        initialDelay: 1500,
-        functionName: 'fetch_prices',
-    });
-}
-
 async function manageFlux() {
     return await retryWithBackoff(async () => {
-        const flux = await engineBalance('terracore', 'FLUX');
+        const flux = await getBalance('terracore', 'FLUX');
         console.log('Current FLUX Balance: ' + flux);
 
         if (flux > 5) {
-            if (await isHeContractPaused('market')) {
-                console.log('[FLUX] Hive Engine market contract is paused — deferring FLUX burn and sell orders');
+            const marketsData = await getMarkets();
+            const fluxMarket = (marketsData.markets || []).find(m => m.symbol === 'FLUX');
+            const refPrice = fluxMarket ? (fluxMarket.last_price_hive || fluxMarket.best_ask_hive) : null;
+
+            if (!Number.isFinite(refPrice) || refPrice <= 0) {
+                console.log('[FLUX] No reference FLUX price on HiveDEX /v1/markets yet (Day 0) — deferring FLUX burn and sell orders');
                 return;
             }
+
+            const status = await getStatus();
+            const currentBlock = status.synced_block || status.chain_lib;
+            if (!Number.isInteger(currentBlock) || currentBlock <= 0) {
+                throw new Error(`Invalid HiveDEX synced_block: ${currentBlock}`);
+            }
+            const expiryBlock = currentBlock + FLUX_ORDER_EXPIRY_BLOCKS;
+
             const burn = flux * 0.25;
-            await transfer('null', burn, 'terracore');
+            await burnToken({
+                hive: ctx.hive,
+                wif: ctx.wif,
+                account: 'terracore',
+                symbol: 'FLUX',
+                amount: burn.toFixed(8),
+                memo: 'Burn $FLUX',
+                precision: 8,
+            });
+            console.log(`[FLUX] Burned ${burn.toFixed(8)} FLUX on HiveDEX`);
 
-            const amount = flux * 0.75;
-            const prices = await fetch_prices('FLUX');
-            const bid = parseFloat(prices.bid);
-            const ask = parseFloat(prices.ask);
-            const spreadPercent = ((ask / bid - 1) * 100).toFixed(2);
-            console.log(`Market: Bid=${bid}, Ask=${ask}, Spread=${spreadPercent}%`);
+            const sellTotal = flux * 0.75;
+            const orderQty = Math.floor((sellTotal / 10) * 1000) / 1000;
+            if (orderQty <= 0) {
+                console.log('[FLUX] Order quantity rounded to 0 — skipping sell orders');
+                return;
+            }
 
-            const order = (amount / 10).toFixed(3);
-            console.log(`Placing 10 sell orders of ${order} FLUX each, priced 2-20% above highest bid`);
+            console.log(`[FLUX] Reference price=${refPrice} HIVE. Placing 10 HiveDEX sell orders of ${orderQty.toFixed(3)} FLUX each, priced 2-20% above reference (expiry_block=${expiryBlock})`);
             for (let i = 1; i <= 10; i++) {
-                const price = (bid * (1 + 0.02 * i)).toFixed(3);
-                await place_order(price, order, 'sell', 'FLUX');
+                const unitPrice = refPrice * (1 + 0.02 * i);
+                const wantHiveNum = orderQty * unitPrice;
+                const wantHiveStr = wantHiveNum.toFixed(3);
+                const wantHiveRaw = toRawAmount(wantHiveStr, 3);
+                if (BigInt(wantHiveRaw) < 100n) {
+                    console.warn(`[FLUX] Skipping sell order #${i}: want_hive ${wantHiveStr} HIVE (< 0.100 HIVE minimum)`);
+                    continue;
+                }
+                await createSellOrder({
+                    hive: ctx.hive,
+                    wif: ctx.wif,
+                    account: 'terracore',
+                    token: 'FLUX',
+                    sellAmount: orderQty.toFixed(8),
+                    wantHive: wantHiveStr,
+                    minFillHive: '100',
+                    expiryBlock,
+                    tokenPrecision: 8,
+                    hivePrecision: 3,
+                });
                 await sleep(2500);
             }
             console.log('FLUX management completed successfully');
@@ -524,26 +359,32 @@ async function updateQuestOracle() {
             return;
         }
 
-        // Fetch SCRAP and FLUX spot prices (both priced in HIVE on Hive Engine)
-        let scrapSpot, fluxSpot;
+        // Fetch SCRAP and FLUX spot prices in HIVE from HiveDEX /v1/markets
+        let marketsData;
         try {
-            const scrapPrices = await fetch_prices('SCRAP');
-            scrapSpot = parseFloat(scrapPrices.bid);
-            if (!scrapSpot || scrapSpot <= 0) throw new Error('invalid SCRAP spot price');
+            marketsData = await retryWithBackoff(
+                () => getMarkets(),
+                { maxAttempts: 3, initialDelay: 1500, functionName: 'updateQuestOracle:getMarkets' }
+            );
         } catch (err) {
             logError('LB_QUEST_ORACLE_SCRAP', err, { fn: 'updateQuestOracle', service: 'LB' });
-            console.error('[QuestOracle] Failed to fetch SCRAP price, skipping update');
+            console.error('[QuestOracle] Failed to fetch HiveDEX /v1/markets, skipping update');
             return;
         }
-        try {
-            const fluxPrices = await fetch_prices('FLUX');
-            fluxSpot = parseFloat(fluxPrices.bid);
-            if (!fluxSpot || fluxSpot <= 0) throw new Error('invalid FLUX spot price');
-        } catch (err) {
-            // FLUX price failure is non-fatal — fall back to target price (flux factor = 1.0)
-            logError('LB_QUEST_ORACLE_FLUX', err, { fn: 'updateQuestOracle', service: 'LB' });
-            console.warn('[QuestOracle] Failed to fetch FLUX price, using target as fallback');
-            fluxSpot = priceFeed.quest_flux_target || QUEST_FLUX_TARGET_DEFAULT;
+
+        const markets = Array.isArray(marketsData.markets) ? marketsData.markets : [];
+        const scrapMarket = markets.find(m => m.symbol === 'SCRAP');
+        const fluxMarket  = markets.find(m => m.symbol === 'FLUX');
+
+        const scrapSpot = scrapMarket ? (scrapMarket.last_price_hive || scrapMarket.best_ask_hive) : null;
+        const fluxSpot  = fluxMarket  ? (fluxMarket.last_price_hive  || fluxMarket.best_ask_hive)  : null;
+
+        // CRITICAL DAY-0 GUARD: before first HiveDEX trades fill, last_price_hive / best_ask_hive
+        // may be null or 0. Skip updating price_feed so existing quest_cost_multiplier and prices
+        // remain intact.
+        if (!Number.isFinite(scrapSpot) || scrapSpot <= 0 || !Number.isFinite(fluxSpot) || fluxSpot <= 0) {
+            console.log(`[QuestOracle] Skipping update — missing/non-positive HiveDEX price (SCRAP=${scrapSpot}, FLUX=${fluxSpot}); preserving existing price_feed`);
+            return;
         }
 
         // Maintain rolling 6-element TWAP histories for both tokens
@@ -770,27 +611,21 @@ async function cleanupExpiredQuests() {
 // ─── Main Cycle ───────────────────────────────────────────────────────────────
 
 async function runCycle() {
-    console.log('\n[1/7] Finding fastest node...');
-    node = await findNode();
-
-    console.log('\n[2/7] Managing FLUX...');
+    console.log('\n[1/5] Managing FLUX...');
     await manageFlux();
 
-    console.log('\n[3/7] Processing SWAP.HIVE...');
-    await withdrawSwapHive();
-
-    console.log('\n[4/7] Distributing rewards...');
+    console.log('\n[2/5] Distributing rewards...');
     await getRewards();
 
-    console.log('\n[5/7] Distributing revenue...');
+    console.log('\n[3/5] Distributing revenue...');
     await distributeRevenue();
 
-    console.log('\n[6/7] Updating quest oracle...');
+    console.log('\n[4/5] Updating quest oracle...');
     await updateQuestOracle();
 
-    console.log('\n[7/7] Generating quest board + cleanup...');
+    console.log('\n[5/5] Generating quest board + cleanup...');
     await generateQuestBoard();
     await cleanupExpiredQuests();
 }
 
-module.exports = { runCycle, generateQuestBoard };
+module.exports = { runCycle, generateQuestBoard, manageFlux, getRewards, distributeRevenue, updateQuestOracle };

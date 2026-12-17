@@ -2,7 +2,6 @@ const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 
 var hive = require('@hiveio/hive-js');
-const SSC = require('sscjs');
 const { MongoClient } = require('mongodb');
 const { Webhook } = require('discord-webhook-node');
 // Per-service contexts
@@ -17,7 +16,7 @@ const globalCtx = require('./context');
 // Handlers
 const { handleOperation: scHandleOp }  = require('./smart-contract/lib/handlers');
 const { handleOperation: nftHandleOp } = require('./nft/lib/handlers');
-const { handleTransaction: heHandleOp } = require('./hive-engine/lib/handlers');
+const { handleHiveDexEvent: heHandleOp } = require('./hive-engine/lib/handlers');
 
 // Queue processors
 const { checkTransactions: scCheckTx }  = require('./smart-contract/lib/queue');
@@ -28,8 +27,8 @@ const { checkTransactions: heCheckTx }  = require('./hive-engine/lib/queue');
 const { runCycle } = require('./lb-rewards/cycle');
 const { sleep }    = require('../shared/retry');
 
-// HE node selection
-const { findNode, updateNodesFromBeacon } = require('../shared/he-node');
+// HiveDEX event poller
+const { startHiveDexEventPoller } = require('../shared/hivedex');
 
 // L1 node selection
 const { findNode: findL1Node, updateNodesFromBeacon: updateL1Nodes, trackError: trackL1Error, recordSuccess: recordL1Success, track429: trackL1_429, disableNode: disableL1Node, getCurrentNode: getL1Node, isNodeDisabled: isL1NodeDisabled } = require('../shared/l1-node');
@@ -124,25 +123,27 @@ async function startL1Stream() {
     poll();
 }
 
-async function startHEStream(node) {
-    const ssc = new SSC(node);
-    ssc.stream(async (err, res) => {
-        try {
-            if (!res['transactions']) {
-                console.log('HE: No transactions');
-                return;
-            }
+function startHiveDexStream(db) {
+    let consecutiveErrors = 0;
+    return startHiveDexEventPoller({
+        db,
+        pollMs: 3000,
+        onEvent: async (ev) => {
+            await heHandleOp(ev);
+        },
+        onHeartbeat: () => {
+            consecutiveErrors = 0;
             globalCtx.lastHEEvent = Date.now();
-            try {
-                for (let i = 0; i < res['transactions'].length; i++) {
-                    await heHandleOp(res['transactions'][i]);
-                }
-            } catch (err) {
-                logError('SYS_HE_STREAM_STALE', err, { fn: 'startHEStream', service: 'SYS' });
-            }
-        } catch (err) {
-            if (!(err instanceof TypeError)) console.log(err);
-        }
+        },
+        onError: (err, ev) => {
+            consecutiveErrors++;
+            logError(
+                'SYS_HE_STREAM_STALE',
+                err,
+                { fn: ev ? `startHiveDexStream:event:${ev.event_id}` : 'startHiveDexStream:poll', service: 'SYS' },
+                consecutiveErrors >= 3 ? 'ERROR' : 'WARN'
+            );
+        },
     });
 }
 
@@ -234,9 +235,8 @@ async function main() {
     // Start Hive L1 stream (SC + NFT share one websocket)
     startL1Stream();
 
-    // Start Hive Engine stream
-    const heNode = await findNode();
-    startHEStream(heNode);
+    // Start HiveDEX event poller
+    startHiveDexStream(db);
 
     // Start lb-rewards cycle in the background
     runLbRewards().catch(err => logError('LB_CYCLE_FAIL', err, { fn: 'runLbRewards', service: 'LB' }, 'FATAL'));
@@ -261,11 +261,6 @@ setInterval(function () {
         process.exit(1);
     }
 }, 3000);
-
-// Refresh HE node list from beacon every 30 minutes
-setInterval(function () {
-    updateNodesFromBeacon().catch(err => logError('SYS_BEACON_UPDATE_FAIL', err, { fn: 'beaconRefresh', service: 'SYS' }));
-}, 1800000);
 
 // Refresh L1 node list from beacon every 30 minutes
 setInterval(function () {

@@ -1,12 +1,11 @@
-const SSC = require('sscjs');
 const { MongoClient } = require('mongodb');
 const { Webhook } = require('discord-webhook-node');
 require('dotenv').config({ path: require('path').join(__dirname, '../../.env') });
 
 const ctx = require('./context');
 const { checkTransactions } = require('./lib/queue');
-const { handleTransaction } = require('./lib/handlers');
-const { findNode, updateNodesFromBeacon } = require('../../shared/he-node');
+const { handleHiveDexEvent } = require('./lib/handlers');
+const { startHiveDexEventPoller } = require('../../shared/hivedex');
 
 // Populate context
 ctx.wif = process.env.ACTIVE_KEY;
@@ -14,43 +13,37 @@ ctx.hook        = new Webhook(process.env.HE_DISCORD_WEBHOOK);
 ctx.market_hook = new Webhook(process.env.HE_MARKET_WEBHOOK);
 ctx.boss_hook   = new Webhook(process.env.HE_BOSS_WEBHOOK);
 ctx.forge_hook  = new Webhook(process.env.HE_FORGE_WEBHOOK);
+if (process.env.SC_DISCORD_WEBHOOK_3) {
+    ctx.quest_hook = new Webhook(process.env.SC_DISCORD_WEBHOOK_3);
+}
 
 const client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 30000 });
 ctx.client = client;
 ctx.db = client.db('terracore');
 
-async function listen(node) {
+async function listen() {
     checkTransactions();
-    const ssc = new SSC(node);
-    ssc.stream((err, res) => {
-        try {
-            if (!res['transactions']) {
-                console.log('No transactions');
-                return;
-            }
+    startHiveDexEventPoller({
+        db: ctx.db,
+        pollMs: 3000,
+        onEvent: async (ev) => {
+            await handleHiveDexEvent(ev);
+        },
+        onHeartbeat: () => {
             ctx.lastevent = Date.now();
-            try {
-                for (let i = 0; i < res['transactions'].length; i++) {
-                    handleTransaction(res['transactions'][i]);
-                }
-            } catch (err) {
-                console.log(err);
-            }
-        } catch (err) {
-            if (!(err instanceof TypeError)) {
-                console.log(err);
-            }
-        }
+        },
+        onError: (err, ev) => {
+            console.error(`[HiveDEX] ${ev ? `event ${ev.event_id}` : 'poll'} error:`, err);
+        },
     });
 }
 
 async function main() {
     await client.connect();
     console.log('-------------------------------------------------------');
-    console.log('Starting to listen for Hive Engine events...');
+    console.log('Starting to listen for HiveDEX events...');
     console.log('-------------------------------------------------------');
-    const node = await findNode();
-    listen(node);
+    listen();
 }
 
 main().catch(err => console.log(err));
@@ -71,9 +64,3 @@ setInterval(function () {
         process.exit(1);
     }
 }, 1000);
-
-setInterval(function () {
-    updateNodesFromBeacon().catch(err => {
-        console.log('Background node update failed:', err.message);
-    });
-}, 1800000);
