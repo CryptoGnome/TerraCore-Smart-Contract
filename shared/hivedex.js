@@ -1,4 +1,6 @@
 const HIVEDEX_ID = 'hivedex';
+const CLAIM_FEE_ACCOUNT = 'hive-swap-fees';
+const MIN_ORDER_FILL_HIVE_RAW = 100n; // 0.100 HIVE consensus minimum
 const DEFAULT_RPC_URLS = [
     'https://rpc.hive-swap.com',
     'https://hiveswap.hashscore.fun',
@@ -213,6 +215,240 @@ async function getBalance(account, symbol, precision, opts) {
 
 async function getMarkets(opts) {
     return rpcGet('/v1/markets', opts);
+}
+
+async function getOpenOrders(token, limit = 100, opts) {
+    const qs = new URLSearchParams({ status: 'open', limit: String(limit) });
+    if (token) qs.set('token', String(token).toUpperCase());
+    return rpcGet(`/v1/orders?${qs.toString()}`, opts);
+}
+
+// ─── Zero-Custody Order Book Sweep (Buy Token with Native L1 HIVE) ────────────
+
+/**
+ * Consensus claim-lock fee: max(0.001 HIVE, ceil(hive_amount * 10 / 10_000)) (0.10%).
+ * Inputs and output are raw milli-HIVE BigInts (precision 3).
+ */
+function computeClaimLockFeeRaw(hiveAmountRaw) {
+    const amt = typeof hiveAmountRaw === 'bigint' ? hiveAmountRaw : BigInt(hiveAmountRaw);
+    if (amt <= 0n) throw new RangeError('hiveAmountRaw must be > 0');
+    const fee = (amt * 10n + 9999n) / 10000n;
+    return fee < 1n ? 1n : fee;
+}
+
+/**
+ * Plans a cheapest-first sweep across open HiveDEX sell orders.
+ * - Excludes self-orders (`seller === buyer`) and asks above `maxUnitPriceHive` (slippage guard).
+ * - Accounts for the 0.10% claim lock fee so total HIVE spent (fills + lock fees) <= `maxHiveRaw`.
+ */
+function planOrderBookSweep(orders, maxHiveRaw, {
+    buyer = '',
+    tokenPrecision = 8,
+    maxUnitPriceHive = null,
+    maxOrders = 10,
+} = {}) {
+    const budgetRaw = typeof maxHiveRaw === 'bigint' ? maxHiveRaw : BigInt(maxHiveRaw);
+    const scale = 10 ** tokenPrecision;
+    const eligible = [];
+
+    for (const o of orders || []) {
+        if (!o || o.status !== 'open') continue;
+        if (buyer && o.seller === buyer) continue;
+
+        const avail = BigInt(o.sell_available || '0');
+        const sellTot = BigInt(o.sell_total || '0');
+        const wantTot = BigInt(o.want_hive || '0');
+        if (avail <= 0n || sellTot <= 0n || wantTot <= 0n) continue;
+
+        const unitPriceHive = (Number(wantTot) / 1000) / (Number(sellTot) / scale);
+        if (!Number.isFinite(unitPriceHive) || unitPriceHive <= 0) continue;
+        if (Number.isFinite(maxUnitPriceHive) && maxUnitPriceHive > 0 && unitPriceHive > maxUnitPriceHive) {
+            continue;
+        }
+
+        const maxRem = avail >= sellTot ? wantTot : (avail * wantTot) / sellTot;
+        if (maxRem < MIN_ORDER_FILL_HIVE_RAW) continue;
+
+        const rawMin = BigInt(o.min_fill_hive || '100');
+        const minFill = rawMin > maxRem ? maxRem : (rawMin < MIN_ORDER_FILL_HIVE_RAW ? MIN_ORDER_FILL_HIVE_RAW : rawMin);
+
+        eligible.push({
+            orderId: Number(o.order_id),
+            seller: o.seller,
+            unitPriceHive,
+            maxRem,
+            minFill,
+        });
+    }
+
+    // Sort cheapest asks first (tie-break by orderId ascending)
+    eligible.sort((a, b) => (a.unitPriceHive - b.unitPriceHive) || (a.orderId - b.orderId));
+
+    const legs = [];
+    let remainingBudget = budgetRaw;
+
+    for (const entry of eligible) {
+        if (legs.length >= maxOrders) break;
+        if (remainingBudget < entry.minFill + computeClaimLockFeeRaw(entry.minFill)) continue;
+
+        let take = entry.maxRem;
+        if (take + computeClaimLockFeeRaw(take) > remainingBudget) {
+            take = (remainingBudget * 10000n) / 10010n;
+            while (take > 0n && take + computeClaimLockFeeRaw(take) > remainingBudget) {
+                take -= 1n;
+            }
+        }
+        if (take < entry.minFill) continue;
+
+        const lockFeeRaw = computeClaimLockFeeRaw(take);
+        legs.push({
+            orderId: entry.orderId,
+            seller: entry.seller,
+            hiveRaw: take,
+            lockFeeRaw,
+            unitPriceHive: entry.unitPriceHive,
+        });
+        remainingBudget -= (take + lockFeeRaw);
+    }
+
+    const totalFillHiveRaw = legs.reduce((s, l) => s + l.hiveRaw, 0n);
+    const totalLockFeeRaw = legs.reduce((s, l) => s + l.lockFeeRaw, 0n);
+    return {
+        legs,
+        totalFillHiveRaw,
+        totalLockFeeRaw,
+        totalSpentHiveRaw: totalFillHiveRaw + totalLockFeeRaw,
+    };
+}
+
+function broadcastOperations(hive, wif, operations) {
+    return new Promise((resolve, reject) => {
+        hive.broadcast.send({ operations, extensions: [] }, { active: wif }, (err, res) => {
+            if (err) reject(err);
+            else resolve(res);
+        });
+    });
+}
+
+function formatHiveRaw(rawMilli) {
+    const val = typeof rawMilli === 'bigint' ? rawMilli : BigInt(rawMilli);
+    const whole = val / 1000n;
+    const frac = (val % 1000n).toString().padStart(3, '0');
+    return `${whole}.${frac} HIVE`;
+}
+
+/**
+ * Executes a 2-step zero-custody HiveDEX order-book sweep:
+ *   1. Batches all `hivedex:claim:<order_id>:<hive_raw>` lock transfers to @hive-swap-fees in 1 L1 tx.
+ *   2. Waits for HiveDEX LIB `order.claimed` events for that tx_id to obtain exact `claim_id`s.
+ *   3. Batches all `hivedex:fill:<claim_id>` native L1 HIVE transfers directly to sellers in 1 L1 tx.
+ */
+async function sweepOrderBook({
+    hive,
+    wif,
+    buyer,
+    token,
+    maxHiveAmount,
+    maxUnitPriceHive = null,
+    maxOrders = 10,
+    waitTimeoutMs = 150000,
+    pollIntervalMs = 3000,
+    _getOpenOrders = getOpenOrders,
+    _getEvents = getEvents,
+    _broadcast = broadcastOperations,
+}) {
+    const sym = String(token).toUpperCase();
+    const maxHiveRaw = BigInt(toRawAmount(maxHiveAmount, 3));
+    if (maxHiveRaw < MIN_ORDER_FILL_HIVE_RAW + 1n) {
+        return { filled: false, reason: 'below_min_trade', spentHive: 0, fillHive: 0, lockFeeHive: 0, fills: [] };
+    }
+
+    const ordersResp = await _getOpenOrders(sym, 100);
+    const plan = planOrderBookSweep(ordersResp.orders || [], maxHiveRaw, {
+        buyer,
+        tokenPrecision: TOKEN_PRECISION[sym] ?? 8,
+        maxUnitPriceHive,
+        maxOrders,
+    });
+
+    if (plan.legs.length === 0) {
+        return { filled: false, reason: 'no_eligible_orders', spentHive: 0, fillHive: 0, lockFeeHive: 0, fills: [] };
+    }
+
+    const claimOps = plan.legs.map((leg) => [
+        'transfer',
+        {
+            from: buyer,
+            to: CLAIM_FEE_ACCOUNT,
+            amount: formatHiveRaw(leg.lockFeeRaw),
+            memo: `hivedex:claim:${leg.orderId}:${leg.hiveRaw.toString()}`,
+        },
+    ]);
+    const claimRes = await _broadcast(hive, wif, claimOps);
+    const claimTxId = claimRes && (claimRes.id || claimRes.tx_id);
+    if (!claimTxId) {
+        throw new Error('HiveDEX claim broadcast returned no tx_id');
+    }
+
+    const deadline = Date.now() + waitTimeoutMs;
+    let claimedEvents = [];
+    while (Date.now() < deadline) {
+        try {
+            const evResp = await _getEvents({ tx_id: claimTxId, kind: 'order.claimed', limit: 50 });
+            if (Array.isArray(evResp.events) && evResp.events.length > 0) {
+                claimedEvents = evResp.events;
+                break;
+            }
+        } catch {}
+        await new Promise((r) => setTimeout(r, pollIntervalMs));
+    }
+
+    if (claimedEvents.length === 0) {
+        throw new Error(`Timed out waiting for HiveDEX order.claimed events for tx ${claimTxId}`);
+    }
+
+    const sellerByOrderId = new Map(plan.legs.map((l) => [l.orderId, l.seller]));
+    const fillOps = [];
+    const fills = [];
+    let actualFillRaw = 0n;
+
+    for (const ev of claimedEvents) {
+        const d = ev.details || {};
+        const orderId = Number(d.order_id);
+        const claimId = Number(d.claim_id);
+        const expectedHiveRaw = BigInt(d.expected_hive || '0');
+        const seller = sellerByOrderId.get(orderId);
+        if (!seller || !Number.isInteger(claimId) || claimId <= 0 || expectedHiveRaw <= 0n) continue;
+
+        fillOps.push([
+            'transfer',
+            {
+                from: buyer,
+                to: seller,
+                amount: formatHiveRaw(expectedHiveRaw),
+                memo: `hivedex:fill:${claimId}`,
+            },
+        ]);
+        actualFillRaw += expectedHiveRaw;
+        fills.push({ orderId, claimId, seller, hive: Number(expectedHiveRaw) / 1000, tokenAmountRaw: d.token_amount });
+    }
+
+    if (fillOps.length === 0) {
+        return { filled: false, reason: 'claims_unmatched', claimTxId, spentHive: Number(plan.totalLockFeeRaw) / 1000, fillHive: 0, lockFeeHive: Number(plan.totalLockFeeRaw) / 1000, fills: [] };
+    }
+
+    const fillRes = await _broadcast(hive, wif, fillOps);
+    const fillTxId = fillRes && (fillRes.id || fillRes.tx_id);
+
+    return {
+        filled: true,
+        claimTxId,
+        fillTxId,
+        fillHive: Number(actualFillRaw) / 1000,
+        lockFeeHive: Number(plan.totalLockFeeRaw) / 1000,
+        spentHive: Number(actualFillRaw + plan.totalLockFeeRaw) / 1000,
+        fills,
+    };
 }
 
 async function getEvents(params = {}, opts) {
@@ -557,6 +793,8 @@ function startHiveDexEventPoller({
 
 module.exports = {
     HIVEDEX_ID,
+    CLAIM_FEE_ACCOUNT,
+    MIN_ORDER_FILL_HIVE_RAW,
     DEFAULT_RPC_URLS,
     TOKEN_PRECISION,
     MAX_TRANSFER_MANY_RECIPIENTS,
@@ -569,8 +807,12 @@ module.exports = {
     getBalanceRaw,
     getBalance,
     getMarkets,
+    getOpenOrders,
     getEvents,
     fetchEventsSince,
+    computeClaimLockFeeRaw,
+    planOrderBookSweep,
+    sweepOrderBook,
     broadcastOp,
     issueToken,
     transferToken,

@@ -5,6 +5,7 @@ const {
     getStatus,
     getBalance,
     getMarkets,
+    sweepOrderBook,
     burnToken,
     chunkTransferMany,
     broadcastOp,
@@ -216,8 +217,7 @@ async function sendHive(to, amount, memo) {
 }
 
 async function distributeRevenue() {
-    // Gated OFF by default at cutover so HIVE funded into @terracore for HiveDEX token
-    // creation or market-making is never swept unexpectedly.
+    // Gated OFF by default until ENABLE_REVENUE_SWEEP=true is set in .env.
     if (process.env.ENABLE_REVENUE_SWEEP !== 'true') {
         console.log('[Revenue] Revenue sweep disabled (ENABLE_REVENUE_SWEEP !== "true") — skipping');
         return;
@@ -227,6 +227,8 @@ async function distributeRevenue() {
         await ensureMongoConnection();
         const rawReserve = Number(process.env.REVENUE_RESERVE_HIVE || 10);
         const reserveHive = Number.isFinite(rawReserve) && rawReserve >= 0 ? rawReserve : 10;
+        const rawSlip = Number(process.env.SCRAP_BUYBACK_MAX_SLIPPAGE_PCT || 15);
+        const maxSlippagePct = Number.isFinite(rawSlip) && rawSlip > 0 ? rawSlip : 15;
 
         const hive_balance = await checkBalance();
         const balance = parseFloat(hive_balance);
@@ -235,24 +237,59 @@ async function distributeRevenue() {
         }
 
         const excess = balance - reserveHive;
-        if (excess > 0.002) {
-            // TODO: Add optional HiveDEX SCRAP buyback sweep (e.g. 50% of excess) once
-            // HiveDEX SCRAP liquidity and automated buyback flow are configured.
-            // The legacy Hive Engine keychain.swap buyback has been removed.
-            const gnome = Math.floor(excess * 0.7 * 1000) / 1000;
-            const asgarth = Math.floor(excess * 0.3 * 1000) / 1000;
-
-            if (gnome > 0) {
-                await sendHive('crypt0gnome', gnome.toFixed(3), 'terracore_revenue_distribution');
-                await sleep(3000);
-            }
-            if (asgarth > 0) {
-                await sendHive('asgarth', asgarth.toFixed(3), 'terracore_revenue_distribution');
-            }
-            console.log(`Revenue distribution completed (reserve=${reserveHive.toFixed(3)} HIVE, distributed=${(gnome + asgarth).toFixed(3)} HIVE)`);
-        } else {
-            console.log(`[Revenue] HIVE balance ${balance.toFixed(3)} <= reserve ${reserveHive.toFixed(3)} — not enough Hive to distribute`);
+        // Need >= 0.205 HIVE excess so 50% buyback clears HiveDEX's 0.100 HIVE minimum fill + 0.10% lock fee
+        if (excess < 0.205) {
+            console.log(`[Revenue] HIVE balance ${balance.toFixed(3)} <= reserve+min (${(reserveHive + 0.205).toFixed(3)}) — not enough Hive to distribute`);
+            return;
         }
+
+        // Step 1: 50% SCRAP buyback via HiveDEX zero-custody order book sweep
+        const buybackBudget = Math.floor(excess * 0.5 * 1000) / 1000;
+        const marketsData = await getMarkets();
+        const scrapMarket = (marketsData.markets || []).find(m => m.symbol === 'SCRAP');
+        const refPrice = scrapMarket ? (scrapMarket.last_price_hive || scrapMarket.best_ask_hive) : null;
+        const maxUnitPriceHive = (Number.isFinite(refPrice) && refPrice > 0)
+            ? refPrice * (1 + maxSlippagePct / 100)
+            : null;
+
+        console.log(`[Revenue] Sweeping up to ${buybackBudget.toFixed(3)} HIVE into SCRAP on HiveDEX (ref=${refPrice}, maxPrice=${maxUnitPriceHive ? maxUnitPriceHive.toFixed(8) : 'none'})`);
+        const sweep = await sweepOrderBook({
+            hive: ctx.hive,
+            wif: ctx.wif,
+            buyer: 'terracore',
+            token: 'SCRAP',
+            maxHiveAmount: buybackBudget.toFixed(3),
+            maxUnitPriceHive,
+        });
+
+        if (!sweep.filled || sweep.spentHive <= 0) {
+            console.log(`[Revenue] No eligible SCRAP sell orders on HiveDEX (reason=${sweep.reason || 'empty'}) — deferring revenue distribution to preserve SCRAP buyback`);
+            return;
+        }
+
+        console.log(`[Revenue] SCRAP buyback complete: ${sweep.fills.length} fill(s), fillHive=${sweep.fillHive.toFixed(3)}, lockFee=${sweep.lockFeeHive.toFixed(3)}, claimTx=${sweep.claimTxId}, fillTx=${sweep.fillTxId}`);
+        await sleep(3000);
+
+        // Step 2: Distribute matched HIVE 70% crypt0gnome / 30% asgarth (never exceeds what was spent on SCRAP buyback, preserving exact 50/50 split even on thin books)
+        const hive_balance_after = await checkBalance();
+        const balance_after = parseFloat(hive_balance_after);
+        if (!Number.isFinite(balance_after)) {
+            throw new Error(`Invalid post-buyback HIVE balance returned: ${hive_balance_after}`);
+        }
+        const remainingExcess = Math.max(0, balance_after - reserveHive);
+        const distributable = Math.min(remainingExcess, sweep.spentHive);
+
+        const gnome = Math.floor(distributable * 0.7 * 1000) / 1000;
+        const asgarth = Math.floor(distributable * 0.3 * 1000) / 1000;
+
+        if (gnome > 0) {
+            await sendHive('crypt0gnome', gnome.toFixed(3), 'terracore_revenue_distribution');
+            await sleep(3000);
+        }
+        if (asgarth > 0) {
+            await sendHive('asgarth', asgarth.toFixed(3), 'terracore_revenue_distribution');
+        }
+        console.log(`[Revenue] Revenue distribution completed (reserve=${reserveHive.toFixed(3)} HIVE, buyback=${sweep.spentHive.toFixed(3)} HIVE, distributed=${(gnome + asgarth).toFixed(3)} HIVE)`);
     }, {
         maxAttempts: 3,
         initialDelay: 2000,
