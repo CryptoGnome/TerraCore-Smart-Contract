@@ -17,7 +17,7 @@ if (process.env.SC_DISCORD_WEBHOOK_3) {
     ctx.quest_hook = new Webhook(process.env.SC_DISCORD_WEBHOOK_3);
 }
 
-const client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 30000 });
+const client = new MongoClient(process.env.MONGO_URL, { serverSelectionTimeoutMS: 30000 });
 ctx.client = client;
 ctx.db = client.db('terracore');
 

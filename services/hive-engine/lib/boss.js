@@ -192,7 +192,7 @@ async function bossFight(username, _planet, seed) {
                 $set: { [`boss_data.${index}.lastBattle`]: now, last_upgrade_time: now },
                 $inc: { version: 1, experience: 100 }
             },
-            { returnOriginal: false }
+            { returnOriginal: false, includeResultMetadata: true }
         );
 
         if (!reserved.value) {

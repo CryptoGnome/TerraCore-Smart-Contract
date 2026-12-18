@@ -10,7 +10,7 @@ const { sleep } = require('../../shared/retry');
 ctx.hive = hive;
 ctx.wif  = process.env.ACTIVE_KEY;
 
-const client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 7000 });
+const client = new MongoClient(process.env.MONGO_URL, { serverSelectionTimeoutMS: 7000 });
 ctx.client = client;
 
 async function boardWatcher() {

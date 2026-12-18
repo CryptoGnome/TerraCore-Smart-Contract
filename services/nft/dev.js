@@ -7,7 +7,7 @@ require('dotenv').config({ path: require('path').join(__dirname, '../../.env') }
 const dbName = 'terracore';
 const wif = process.env.NFT_ACTIVE_KEY;
 const wif2 = process.env.FUNKY_ACTIVE;
-var client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 7000 });
+var client = new MongoClient(process.env.MONGO_URL, { serverSelectionTimeoutMS: 7000 });
 
 
 

@@ -26,7 +26,7 @@ ctx.hook2 = new Webhook(process.env.NFT_DISCORD_WEBHOOK2);
 ctx.hook3 = new Webhook(process.env.NFT_DISCORD_WEBHOOK3);
 ctx.hook4 = new Webhook(process.env.NFT_DISCORD_WEBHOOK4);
 
-const client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 30000 });
+const client = new MongoClient(process.env.MONGO_URL, { serverSelectionTimeoutMS: 30000 });
 ctx.client = client;
 
 async function establishConnection() {

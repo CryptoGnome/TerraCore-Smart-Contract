@@ -63,7 +63,7 @@ async function claim(username) {
         const reserved = await collection.findOneAndUpdate(
             { username, lastPayout: { $lt: now - 30000 } },
             { $set: { scrap: 0, cooldown: now, lastPayout: now, claims: currentClaims - 1, lastclaim: newLastclaim }, $inc: { version: 1 } },
-            { returnOriginal: false }
+            { returnOriginal: false, includeResultMetadata: true }
         );
 
         if (!reserved.value) {

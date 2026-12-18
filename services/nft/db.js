@@ -6,7 +6,7 @@ require('dotenv').config({ path: require('path').join(__dirname, '../../.env') }
 
 
 const dbName = 'terracore';
-var client = new MongoClient(process.env.MONGO_URL, { useNewUrlParser: true, useUnifiedTopology: true, serverSelectionTimeoutMS: 7000 });
+var client = new MongoClient(process.env.MONGO_URL, { serverSelectionTimeoutMS: 7000 });
 
 
 
