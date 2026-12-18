@@ -13,7 +13,7 @@ const {
     getWeekBounds,
     isColonyBetaAllowed,
 } = require('../shared/colonies-config');
-const { chunkIssueMany } = require('../shared/hivedex');
+const { chunkIssueMany, computeCandleVwap, getOracleMarketPrice } = require('../shared/hivedex');
 const {
     foundColony,
     startColonyShift,
@@ -22,7 +22,7 @@ const {
     fuseColonyCore,
 } = require('../services/hive-engine/lib/colonies');
 const { collectColonyShifts, rollShiftRewards } = require('../services/smart-contract/lib/colonies');
-const { settleColonyWeek } = require('../services/lb-rewards/cycle');
+const { settleColonyWeek, updateQuestOracle } = require('../services/lb-rewards/cycle');
 
 // ─── Minimal In-Memory MongoDB Mock ───────────────────────────────────────────
 
@@ -310,6 +310,61 @@ async function run() {
     const r2 = rollShiftRewards(sol, { buildings: { drill: 10, lab: 10, reactor: 10 } }, { type: 'expedition', reactor_boosted: true, drill_level: 10, lab_level: 10, reactor_level: 10 }, 'seed-abc');
     assert.deepStrictEqual(r1, r2);
     assert.strictEqual(r1.ticketMult, 3.0);
+
+    // 9. Oracle hardening: 24h candle VWAP wash-trade resistance & fallback
+    const tNow = Date.UTC(2026, 11, 18, 15, 0, 0);
+    const candles = [
+        // 100 HIVE legit trade at 0.00005 HIVE/SCRAP (2,000,000 SCRAP)
+        { timestamp: '2026-12-18T12:00:00', volume_hive: '100000', volume_token: '200000000000000' },
+        // 0.100 HIVE wash trade at 10x price (0.0005 HIVE/SCRAP -> 200 SCRAP)
+        { timestamp: '2026-12-18T14:55:00', volume_hive: '100', volume_token: '20000000000' },
+    ];
+    const vwap = computeCandleVwap(candles, { nowMs: tNow });
+    assert(vwap && Math.abs(vwap - 0.000050045) < 1e-7, `Wash trade should barely move VWAP, got ${vwap}`);
+
+    // Below 1 HIVE min volume -> returns null and falls back to last_price_hive
+    const lowVol = computeCandleVwap([{ timestamp: '2026-12-18T14:55:00', volume_hive: '500', volume_token: '1000000000000' }], { nowMs: tNow });
+    assert.strictEqual(lowVol, null);
+    const fallbackRes = await getOracleMarketPrice('SCRAP', { last_price_hive: 0.00006 }, {
+        nowMs: tNow,
+        _getMarketCandles: async () => ({ candles: [] }),
+    });
+    assert.strictEqual(fallbackRes.source, 'last_price');
+    assert.strictEqual(fallbackRes.price, 0.00006);
+
+    // 10. Oracle hardening: circuit-breaker ±50% step clamp converges instead of deadlocking
+    const oDb = createMockDb();
+    await oDb.collection('price_feed').insertOne({
+        date: 'global',
+        quest_cost_multiplier: 5.0,
+        quest_target_price: 0.0003,
+        quest_flux_target: 3.0,
+        scrap_price_history: [0.00006, 0.00006, 0.00006, 0.00006, 0.00006, 0.00006],
+        flux_price_history: [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        quest_oracle_updated_at: 0,
+    });
+    // Suppose SCRAP dumps 10x (0.000006 -> target mult skyrockets); should clamp to +50% (7.5x), not freeze at 5.0!
+    // Force full history jump to test >50% swing directly:
+    await oDb.collection('price_feed').updateOne(
+        { date: 'global' },
+        { $set: { scrap_price_history: [0.000015, 0.000015, 0.000015, 0.000015, 0.000015] } }
+    );
+    const step1 = await updateQuestOracle({
+        db: oDb,
+        now: tNow,
+        _getMarkets: async () => ({ markets: [{ symbol: 'SCRAP', last_price_hive: 0.000015 }, { symbol: 'FLUX', last_price_hive: 1.0 }] }),
+        _getOracleMarketPrice: async (sym) => ({ price: sym === 'SCRAP' ? 0.000015 : 1.0, source: 'vwap_24h' }),
+    });
+    assert.strictEqual(step1.breakerTripped, true);
+    assert.strictEqual(step1.appliedMultiplier, 7.5, 'Should step-clamp up by +50% from 5.0 to 7.5');
+    // Second 4h cycle continues converging (7.5 -> 11.25) instead of staying stuck!
+    const step2 = await updateQuestOracle({
+        db: oDb,
+        now: tNow + 5 * 3600 * 1000,
+        _getMarkets: async () => ({ markets: [{ symbol: 'SCRAP', last_price_hive: 0.000015 }, { symbol: 'FLUX', last_price_hive: 1.0 }] }),
+        _getOracleMarketPrice: async (sym) => ({ price: sym === 'SCRAP' ? 0.000015 : 1.0, source: 'vwap_24h' }),
+    });
+    assert.strictEqual(step2.appliedMultiplier, 11.25, 'Should keep converging to 11.25 on next cycle');
 
     console.log('ALL COLONIES STAGE 1 SMART CONTRACT TESTS PASSED!');
 }

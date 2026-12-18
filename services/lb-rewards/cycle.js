@@ -5,6 +5,7 @@ const {
     getStatus,
     getBalance,
     getMarkets,
+    getOracleMarketPrice,
     getOpenOrders,
     fromRawAmount,
     sweepOrderBook,
@@ -36,7 +37,6 @@ async function fetchWithTimeout(url, timeoutMs = 10000, options = {}) {
     }
 }
 
-const TIER_BASE_COST  = { 1: 10,  2: 50,  3: 235,  4: 985,  5: 4010 };
 const TIER_DURATION   = { 1: 1,   2: 4,   3: 12,   4: 24,   5: 48   };
 const TIER_BASE_ROLLS = { 1: 2,   2: 3,   3: 4,    4: 6,    5: 10   };
 const QUEST_TARGET_PRICE_DEFAULT = 0.0003;       // target SCRAP price in HIVE
@@ -433,27 +433,31 @@ async function manageFlux() {
 
 // ─── Quest Oracle ─────────────────────────────────────────────────────────────
 
-async function updateQuestOracle() {
+async function updateQuestOracle({
+    db: dbOverride,
+    now = Date.now(),
+    _getMarkets = getMarkets,
+    _getOracleMarketPrice = getOracleMarketPrice,
+} = {}) {
     try {
-        const db = ctx.client.db('terracore');
+        const db = dbOverride || ctx.client.db('terracore');
         const priceFeed = await db.collection('price_feed').findOne({ date: 'global' });
         if (!priceFeed) {
             console.log('[QuestOracle] price_feed not found, skipping');
             return;
         }
 
-        const now = Date.now();
         const lastUpdated = priceFeed.quest_oracle_updated_at || 0;
         if (now - lastUpdated < ORACLE_INTERVAL_MS) {
             console.log('[QuestOracle] < 4h since last update, skipping');
             return;
         }
 
-        // Fetch SCRAP and FLUX spot prices in HIVE from HiveDEX /v1/markets
+        // Fetch SCRAP and FLUX prices in HIVE from HiveDEX (24h candle VWAP >= 1 HIVE vol, fallback to /v1/markets)
         let marketsData;
         try {
             marketsData = await retryWithBackoff(
-                () => getMarkets(),
+                () => _getMarkets(),
                 { maxAttempts: 3, initialDelay: 1500, functionName: 'updateQuestOracle:getMarkets' }
             );
         } catch (err) {
@@ -466,12 +470,15 @@ async function updateQuestOracle() {
         const scrapMarket = markets.find(m => m.symbol === 'SCRAP');
         const fluxMarket  = markets.find(m => m.symbol === 'FLUX');
 
-        const scrapSpot = scrapMarket ? (scrapMarket.last_price_hive || scrapMarket.best_ask_hive) : null;
-        const fluxSpot  = fluxMarket  ? (fluxMarket.last_price_hive  || fluxMarket.best_ask_hive)  : null;
+        const [scrapRes, fluxRes] = await Promise.all([
+            _getOracleMarketPrice('SCRAP', scrapMarket, { nowMs: now }),
+            _getOracleMarketPrice('FLUX', fluxMarket, { nowMs: now }),
+        ]);
+        const scrapSpot = scrapRes.price;
+        const fluxSpot  = fluxRes.price;
 
-        // CRITICAL DAY-0 GUARD: before first HiveDEX trades fill, last_price_hive / best_ask_hive
-        // may be null or 0. Skip updating price_feed so existing quest_cost_multiplier and prices
-        // remain intact.
+        // CRITICAL DAY-0 GUARD: before first HiveDEX trades fill, prices may be null or 0.
+        // Skip updating price_feed so existing quest_cost_multiplier and prices remain intact.
         if (!Number.isFinite(scrapSpot) || scrapSpot <= 0 || !Number.isFinite(fluxSpot) || fluxSpot <= 0) {
             console.log(`[QuestOracle] Skipping update — missing/non-positive HiveDEX price (SCRAP=${scrapSpot}, FLUX=${fluxSpot}); preserving existing price_feed`);
             return;
@@ -495,29 +502,30 @@ async function updateQuestOracle() {
         // Combined oracle formula:
         //   scrapFactor = targetScrap / scrapTwap  — keeps USD quest cost stable as SCRAP moves
         //   fluxFactor  = max(1, √(fluxTwap/targetFlux))  — ONE-WAY: only raises costs, never lowers
-        //
-        // Why one-way? When FLUX is cheap, making quests cheaper in SCRAP would push MORE items
-        // onto the market into an already depressed FLUX price — procyclical and harmful.
-        // The SCRAP oracle already handles accessibility (SCRAP rising → fewer SCRAP needed).
-        // The FLUX factor only activates above target to protect FLUX when farming is most profitable.
         const scrapFactor = targetScrap / scrapTwap;
         const fluxFactor  = Math.max(1.0, Math.sqrt(fluxTwap / targetFlux));
         const rawMultiplier = scrapFactor * fluxFactor;
-        const newMultiplier = Math.min(Math.max(rawMultiplier, 1.0), ORACLE_MAX_MULTIPLIER);
+        const uncappedMultiplier = Math.min(Math.max(rawMultiplier, 1.0), ORACLE_MAX_MULTIPLIER);
 
-        // Circuit breaker: >50% swing blocks the multiplier write, TWAP still advances
+        // Step-clamp circuit breaker: >50% per-cycle swing is clamped to ±50% instead of
+        // freezing forever — blocks flash manipulation while still converging on genuine moves.
         const prevMultiplier = priceFeed.quest_cost_multiplier || 1.0;
         const isWarmup = scrapHistory.length < 2 || fluxHistory.length < 2;
-        const swing = prevMultiplier > 0 ? Math.abs(newMultiplier - prevMultiplier) / prevMultiplier : 0;
+        const swing = prevMultiplier > 0 ? Math.abs(uncappedMultiplier - prevMultiplier) / prevMultiplier : 0;
         const breakerTripped = !isWarmup && swing > ORACLE_MAX_CYCLE_CHANGE;
 
+        let appliedMultiplier = uncappedMultiplier;
         if (breakerTripped) {
-            console.warn(`[QuestOracle] Circuit breaker: prev=${prevMultiplier.toFixed(4)} raw=${newMultiplier.toFixed(4)} swing=${(swing*100).toFixed(1)}% — multiplier held`);
+            const maxStepUp = Math.min(ORACLE_MAX_MULTIPLIER, prevMultiplier * (1 + ORACLE_MAX_CYCLE_CHANGE));
+            const maxStepDown = Math.max(1.0, prevMultiplier * (1 - ORACLE_MAX_CYCLE_CHANGE));
+            appliedMultiplier = uncappedMultiplier > prevMultiplier ? maxStepUp : maxStepDown;
+
+            console.warn(`[QuestOracle] Circuit breaker clamped: prev=${prevMultiplier.toFixed(4)} target=${uncappedMultiplier.toFixed(4)} clamped=${appliedMultiplier.toFixed(4)} swing=${(swing * 100).toFixed(1)}%`);
             try {
                 const { Webhook } = require('discord-webhook-node');
                 if (process.env.SC_DISCORD_WEBHOOK) {
                     const hook = new Webhook(process.env.SC_DISCORD_WEBHOOK);
-                    await hook.send(`⚠️ Quest oracle circuit breaker: prev=${prevMultiplier.toFixed(4)} → raw=${newMultiplier.toFixed(4)} (SCRAP=${scrapSpot}, FLUX=${fluxSpot}). Multiplier unchanged.`);
+                    await hook.send(`⚠️ Quest oracle circuit breaker clamped: prev=${prevMultiplier.toFixed(4)} → target=${uncappedMultiplier.toFixed(4)} → clamped=${appliedMultiplier.toFixed(4)} (SCRAP=${scrapSpot} [${scrapRes.source}], FLUX=${fluxSpot} [${fluxRes.source}]).`);
                 }
             } catch (webhookErr) {
                 console.error('[QuestOracle] Discord alert failed:', webhookErr.message);
@@ -530,10 +538,10 @@ async function updateQuestOracle() {
             quest_oracle_updated_at: now,
             quest_target_price: targetScrap,
             quest_flux_target:  targetFlux,
+            quest_cost_multiplier: appliedMultiplier,
             // scrap_usd is NOT written here — it's the USD price maintained by fetch_cost() in the API.
             // scrapSpot is the HIVE price; overwriting scrap_usd with it would corrupt the USD display.
         };
-        if (!breakerTripped) updateFields.quest_cost_multiplier = newMultiplier;
 
         await db.collection('price_feed').updateOne(
             { date: 'global' },
@@ -541,11 +549,8 @@ async function updateQuestOracle() {
             { upsert: false }
         );
 
-        if (!breakerTripped) {
-            console.log(`[QuestOracle] Updated: SCRAP=${scrapSpot.toFixed(8)} FLUX=${fluxSpot.toFixed(4)} scrapFactor=${scrapFactor.toFixed(3)} fluxFactor=${fluxFactor.toFixed(3)} multiplier=${newMultiplier.toFixed(4)} (prev=${prevMultiplier.toFixed(4)})`);
-        } else {
-            console.log(`[QuestOracle] TWAP updated, multiplier held at ${prevMultiplier.toFixed(4)}: SCRAP=${scrapSpot.toFixed(8)} FLUX=${fluxSpot.toFixed(4)}`);
-        }
+        console.log(`[QuestOracle] Updated: SCRAP=${scrapSpot.toFixed(8)} (${scrapRes.source}) FLUX=${fluxSpot.toFixed(4)} (${fluxRes.source}) scrapFactor=${scrapFactor.toFixed(3)} fluxFactor=${fluxFactor.toFixed(3)} multiplier=${appliedMultiplier.toFixed(4)} (prev=${prevMultiplier.toFixed(4)}${breakerTripped ? ', clamped' : ''})`);
+        return { appliedMultiplier, uncappedMultiplier, breakerTripped, scrapSpot, fluxSpot, scrapSource: scrapRes.source, fluxSource: fluxRes.source };
     } catch (err) {
         logError('LB_QUEST_ORACLE_FAIL', err, { fn: 'updateQuestOracle', service: 'LB' });
     }

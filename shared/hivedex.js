@@ -228,6 +228,77 @@ async function getMarkets(opts) {
     return rpcGet('/v1/markets', opts);
 }
 
+async function getMarketCandles(symbol, { interval = '1h', limit = 24 } = {}, opts) {
+    if (!symbol || typeof symbol !== 'string') {
+        throw new TypeError('symbol must be a non-empty string');
+    }
+    const qs = new URLSearchParams({ interval: String(interval), limit: String(limit) });
+    return rpcGet(`/v1/markets/${encodeURIComponent(symbol.toUpperCase())}/candles?${qs.toString()}`, opts);
+}
+
+/**
+ * Compute volume-weighted average price (in HIVE per 1 whole token) across HiveDEX
+ * candles within `windowMs` (default 24h). Returns `null` if total HIVE volume is
+ * below `minHiveRaw` (default 1000n = 1.000 HIVE) so low-volume dust trades cannot
+ * skew the oracle.
+ */
+function computeCandleVwap(candles, {
+    nowMs = Date.now(),
+    windowMs = 24 * 60 * 60 * 1000,
+    minHiveRaw = 1000n,
+    tokenPrecision = 8,
+} = {}) {
+    if (!Array.isArray(candles) || candles.length === 0) return null;
+    const cutoff = nowMs - windowMs;
+    let hiveRaw = 0n;
+    let tokenRaw = 0n;
+
+    for (const c of candles) {
+        if (!c || !c.timestamp) continue;
+        const tsStr = String(c.timestamp);
+        const ts = Date.parse(tsStr.endsWith('Z') ? tsStr : `${tsStr}Z`);
+        if (!Number.isFinite(ts) || ts < cutoff) continue;
+        try {
+            const h = BigInt(c.volume_hive || '0');
+            const t = BigInt(c.volume_token || '0');
+            if (h > 0n && t > 0n) {
+                hiveRaw += h;
+                tokenRaw += t;
+            }
+        } catch {}
+    }
+
+    if (hiveRaw < minHiveRaw || tokenRaw <= 0n) return null;
+    const price = (Number(hiveRaw) / 1e3) / (Number(tokenRaw) / (10 ** tokenPrecision));
+    return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+/**
+ * Prefer 24h candle VWAP (>= 1.000 HIVE volume) to neutralize 0.100 HIVE wash-trade
+ * nudges on `last_price_hive`; fall back cleanly to `last_price_hive || best_ask_hive`
+ * on quiet days or transient candle-endpoint errors.
+ */
+async function getOracleMarketPrice(symbol, marketFallback, {
+    nowMs = Date.now(),
+    windowMs = 24 * 60 * 60 * 1000,
+    minHiveRaw = 1000n,
+    _getMarketCandles = getMarketCandles,
+} = {}) {
+    const sym = String(symbol).toUpperCase();
+    const tokenPrecision = TOKEN_PRECISION[sym] ?? 8;
+    try {
+        const data = await _getMarketCandles(sym, { interval: '1h', limit: 24 });
+        const vwap = computeCandleVwap(data?.candles, { nowMs, windowMs, minHiveRaw, tokenPrecision });
+        if (vwap !== null) return { price: vwap, source: 'vwap_24h' };
+    } catch {}
+
+    const last = marketFallback ? Number(marketFallback.last_price_hive) : NaN;
+    if (Number.isFinite(last) && last > 0) return { price: last, source: 'last_price' };
+    const ask = marketFallback ? Number(marketFallback.best_ask_hive) : NaN;
+    if (Number.isFinite(ask) && ask > 0) return { price: ask, source: 'best_ask' };
+    return { price: null, source: 'none' };
+}
+
 async function getOpenOrders(token, limit = 100, opts) {
     const qs = new URLSearchParams({ status: 'open', limit: String(limit) });
     if (token) qs.set('token', String(token).toUpperCase());
@@ -956,6 +1027,9 @@ module.exports = {
     getStakeRaw,
     getStake,
     getMarkets,
+    getMarketCandles,
+    computeCandleVwap,
+    getOracleMarketPrice,
     getOpenOrders,
     getEvents,
     fetchEventsSince,
