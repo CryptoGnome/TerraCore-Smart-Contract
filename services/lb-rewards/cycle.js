@@ -5,16 +5,24 @@ const {
     getStatus,
     getBalance,
     getMarkets,
+    getOpenOrders,
+    fromRawAmount,
     sweepOrderBook,
     burnToken,
     chunkTransferMany,
     broadcastOp,
     createSellOrder,
+    cancelSellOrder,
+    buildProgressiveSellLadder,
     toRawAmount,
 } = require('../../shared/hivedex');
 var seedrandom = require('seedrandom');
 
 const FLUX_ORDER_EXPIRY_BLOCKS = 201600; // ~7 days at 28,800 Hive blocks/day
+const FLUX_LADDER_RUNGS = 15;            // 10-20 progressive rungs (smaller near spread -> larger up to +50%)
+const FLUX_LADDER_MIN_MARKUP = 0.02;     // +2% closest rung
+const FLUX_LADDER_MAX_MARKUP = 0.50;     // +50% top rung
+const HIVEDEX_MAX_OPEN_ORDERS = 25;      // HiveDEX consensus cap per account per token
 
 async function fetchWithTimeout(url, timeoutMs = 10000, options = {}) {
     const controller = new AbortController();
@@ -321,6 +329,7 @@ async function manageFlux() {
             }
             const expiryBlock = currentBlock + FLUX_ORDER_EXPIRY_BLOCKS;
 
+            // Step 1: Burn 25% of NEW liquid FLUX FIRST (never double-burn re-laddered orders)
             const burn = flux * 0.25;
             await burnToken({
                 hive: ctx.hive,
@@ -333,30 +342,72 @@ async function manageFlux() {
             });
             console.log(`[FLUX] Burned ${burn.toFixed(8)} FLUX on HiveDEX`);
 
-            const sellTotal = flux * 0.75;
-            const orderQty = Math.floor((sellTotal / 10) * 1000) / 1000;
-            if (orderQty <= 0) {
-                console.log('[FLUX] Order quantity rounded to 0 — skipping sell orders');
+            // Step 2: Respect HiveDEX's 25 open-order cap per account/token.
+            // If placing 15 new rungs would exceed 25 open orders, cancel existing non-claimed
+            // @terracore FLUX orders, wait for LIB unlock, and re-ladder everything cleanly together.
+            let sellTotal = flux * 0.75;
+            let openResp = await getOpenOrders('FLUX', 100);
+            let ownOpen = (openResp.orders || []).filter(o => o.seller === 'terracore' && o.status === 'open');
+            let availableSlots = HIVEDEX_MAX_OPEN_ORDERS - ownOpen.length;
+
+            if (availableSlots < FLUX_LADDER_RUNGS && ownOpen.length > 0) {
+                const cancellable = ownOpen.filter(o => BigInt(o.sell_claimed || '0') === 0n);
+                if (cancellable.length > 0) {
+                    console.log(`[FLUX] Consolidating ${cancellable.length} open @terracore FLUX order(s) to stay under HiveDEX 25-order cap`);
+                    const cancelledIds = new Set();
+                    for (const ord of cancellable) {
+                        await cancelSellOrder({
+                            hive: ctx.hive,
+                            wif: ctx.wif,
+                            account: 'terracore',
+                            orderId: ord.order_id,
+                        });
+                        cancelledIds.add(Number(ord.order_id));
+                        await sleep(2000);
+                    }
+
+                    // Wait up to 120s for LIB to unlock cancelled FLUX before re-laddering
+                    const deadline = Date.now() + 120000;
+                    while (Date.now() < deadline) {
+                        await sleep(5000);
+                        openResp = await getOpenOrders('FLUX', 100);
+                        ownOpen = (openResp.orders || []).filter(o => o.seller === 'terracore' && o.status === 'open');
+                        const stillPending = ownOpen.some(o => cancelledIds.has(Number(o.order_id)));
+                        if (!stillPending) break;
+                    }
+
+                    availableSlots = HIVEDEX_MAX_OPEN_ORDERS - ownOpen.length;
+                    // Re-read exact unlocked liquid FLUX after burn + cancels settled
+                    const unlockedExpected = cancellable.reduce(
+                        (sum, o) => sum + parseFloat(fromRawAmount(o.sell_available || '0', 8)),
+                        0
+                    );
+                    const freshBalance = await getBalance('terracore', 'FLUX');
+                    sellTotal = Math.min(freshBalance, (flux * 0.75) + unlockedExpected);
+                }
+            }
+
+            const targetRungs = Math.max(1, Math.min(FLUX_LADDER_RUNGS, availableSlots));
+            const ladder = buildProgressiveSellLadder(sellTotal, refPrice, {
+                rungs: targetRungs,
+                minMarkup: FLUX_LADDER_MIN_MARKUP,
+                maxMarkup: FLUX_LADDER_MAX_MARKUP,
+            });
+
+            if (ladder.length === 0) {
+                console.log('[FLUX] Sell total too small for HiveDEX 0.100 HIVE minimum — skipping sell orders');
                 return;
             }
 
-            console.log(`[FLUX] Reference price=${refPrice} HIVE. Placing 10 HiveDEX sell orders of ${orderQty.toFixed(3)} FLUX each, priced 2-20% above reference (expiry_block=${expiryBlock})`);
-            for (let i = 1; i <= 10; i++) {
-                const unitPrice = refPrice * (1 + 0.02 * i);
-                const wantHiveNum = orderQty * unitPrice;
-                const wantHiveStr = wantHiveNum.toFixed(3);
-                const wantHiveRaw = toRawAmount(wantHiveStr, 3);
-                if (BigInt(wantHiveRaw) < 100n) {
-                    console.warn(`[FLUX] Skipping sell order #${i}: want_hive ${wantHiveStr} HIVE (< 0.100 HIVE minimum)`);
-                    continue;
-                }
+            console.log(`[FLUX] Reference price=${refPrice} HIVE. Placing ${ladder.length} progressive sell orders totaling ${sellTotal.toFixed(3)} FLUX (+${(FLUX_LADDER_MIN_MARKUP * 100).toFixed(0)}% to +${(FLUX_LADDER_MAX_MARKUP * 100).toFixed(0)}%, smaller near spread -> larger up high, expiry_block=${expiryBlock})`);
+            for (const rung of ladder) {
                 await createSellOrder({
                     hive: ctx.hive,
                     wif: ctx.wif,
                     account: 'terracore',
                     token: 'FLUX',
-                    sellAmount: orderQty.toFixed(8),
-                    wantHive: wantHiveStr,
+                    sellAmount: rung.sellAmount,
+                    wantHive: rung.wantHive,
                     minFillHive: '100',
                     expiryBlock,
                     tokenPrecision: 8,

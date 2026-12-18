@@ -693,6 +693,109 @@ async function createSellOrder({
     return broadcastOp({ hive, wif, account, payload });
 }
 
+async function cancelSellOrder({ hive, wif, account = 'terracore', orderId }) {
+    const id = typeof orderId === 'number' ? orderId : Number(orderId);
+    if (!Number.isInteger(id) || id <= 0) {
+        throw new RangeError(`orderId must be a positive integer, got ${orderId}`);
+    }
+    return broadcastOp({
+        hive,
+        wif,
+        account,
+        payload: { op: 'order.cancel', order_id: id },
+    });
+}
+
+/**
+ * Builds a progressive sell ladder: smaller orders near the spread so price moves
+ * up easily, scaling up in both spacing and size as price rises toward maxMarkup.
+ * Automatically folds any tiny bottom rung below HiveDEX's 0.100 HIVE minimum
+ * into the next rung so 100% of sellTotal is listed with zero overdraw.
+ */
+function buildProgressiveSellLadder(sellTotal, refPrice, {
+    rungs = 15,
+    minMarkup = 0.02,
+    maxMarkup = 0.50,
+    priceCurvePower = 1.35,
+    sizeCurvePower = 1.8,
+    minOrderHive = 0.100,
+    qtyDecimals = 3,
+} = {}) {
+    const total = Number(sellTotal);
+    const ref = Number(refPrice);
+    if (!Number.isFinite(total) || total <= 0 || !Number.isFinite(ref) || ref <= 0) {
+        return [];
+    }
+    const n = Math.max(1, Math.min(25, Math.floor(rungs)));
+    const qtyScale = 10 ** qtyDecimals;
+    // Floor total to qtyDecimals so sum of rungs can never exceed available balance
+    const totalUnits = Math.floor(total * qtyScale);
+    if (totalUnits <= 0) return [];
+
+    const weights = [];
+    let weightSum = 0;
+    for (let i = 0; i < n; i++) {
+        const w = Math.pow(i + 1, sizeCurvePower);
+        weights.push(w);
+        weightSum += w;
+    }
+
+    const rawRungs = [];
+    let allocatedUnits = 0;
+    for (let i = 0; i < n; i++) {
+        const t = n === 1 ? 0 : i / (n - 1);
+        const markup = minMarkup + (maxMarkup - minMarkup) * Math.pow(t, priceCurvePower);
+        const unitPrice = ref * (1 + markup);
+        const units = i === n - 1
+            ? Math.max(0, totalUnits - allocatedUnits)
+            : Math.floor((totalUnits * weights[i]) / weightSum);
+        allocatedUnits += units;
+        rawRungs.push({ index: i + 1, markup, unitPrice, units });
+    }
+
+    // Fold any bottom rungs below minOrderHive forward so every emitted order satisfies HiveDEX >= 0.100 HIVE
+    const minHiveMilli = BigInt(toRawAmount(minOrderHive, 3));
+    const orders = [];
+    let carryUnits = 0;
+
+    for (const r of rawRungs) {
+        const combinedUnits = r.units + carryUnits;
+        if (combinedUnits <= 0) continue;
+        const qty = combinedUnits / qtyScale;
+        const wantHiveStr = (qty * r.unitPrice).toFixed(3);
+        const wantHiveRaw = BigInt(toRawAmount(wantHiveStr, 3));
+
+        if (wantHiveRaw < minHiveMilli) {
+            carryUnits = combinedUnits;
+            continue;
+        }
+
+        orders.push({
+            rung: orders.length + 1,
+            markup: r.markup,
+            unitPrice: r.unitPrice,
+            qtyUnits: combinedUnits,
+            sellAmount: qty.toFixed(8),
+            wantHive: wantHiveStr,
+            wantHiveRaw: wantHiveRaw.toString(),
+        });
+        carryUnits = 0;
+    }
+
+    // If trailing dust carried past the last rung, fold into the top emitted rung
+    if (carryUnits > 0 && orders.length > 0) {
+        const top = orders[orders.length - 1];
+        top.qtyUnits += carryUnits;
+        const qty = top.qtyUnits / qtyScale;
+        const wantHiveStr = (qty * top.unitPrice).toFixed(3);
+        top.sellAmount = qty.toFixed(8);
+        top.wantHive = wantHiveStr;
+        top.wantHiveRaw = toRawAmount(wantHiveStr, 3);
+    }
+
+    return orders.map(({ qtyUnits, ...rest }) => rest);
+}
+
 // ─── Event Poller ─────────────────────────────────────────────────────────────
 
 function startHiveDexEventPoller({
@@ -820,5 +923,7 @@ module.exports = {
     transferManyToken,
     burnToken,
     createSellOrder,
+    cancelSellOrder,
+    buildProgressiveSellLadder,
     startHiveDexEventPoller,
 };
