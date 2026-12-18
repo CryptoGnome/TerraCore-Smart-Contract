@@ -2,6 +2,7 @@ const { MongoTopologyClosedError } = require('mongodb');
 const ctx = require('../context');
 const { webhook, webhook4 } = require('./webhooks');
 const { sendTransaction } = require('./queue');
+const { isValidCoreType, isColonyBetaAllowed } = require('../../../shared/colonies-config');
 
 // A listing's full value (unit price * amount) must reach the 0.05 HIVE per-transaction
 // floor, otherwise it can never be purchased — the buy path rejects anything below 0.05.
@@ -109,6 +110,45 @@ async function listItem(_item, seller) {
                 console.log('Consumable not found');
                 return;
             }
+        } else if (isValidCoreType(_item.type)) {
+            if (!(await isColonyBetaAllowed(ctx.db, seller))) {
+                console.warn(`[NFT] core listing rejected: ${seller} not in colony beta`);
+                return;
+            }
+            const coreType = _item.type.toLowerCase();
+            let core = await ctx.db.collection('cores').findOne({ username: seller, type: coreType, amount: { $gt: 0 } });
+            if (core) {
+                if (!core.market) {
+                    core.market = { listed: false, amount: 0, price: 0, seller: null, created: 0, expires: 0, sold: 0 };
+                }
+                const baseAmount = core.market.listed == true ? core.market.amount : 0;
+                const reqAmount = Math.floor(Number(_item.amount) || 0);
+                if (reqAmount <= 0) return;
+                const prospectiveAmount = Math.min(baseAmount + reqAmount, core.amount);
+                if ((parseFloat(_item.price) || 0) * prospectiveAmount < MIN_LISTING_HIVE) {
+                    console.log(`Core listing below ${MIN_LISTING_HIVE} HIVE floor (${_item.price} x ${prospectiveAmount}), rejecting`);
+                    return;
+                }
+                if (core.market.listed == true) {
+                    core.market.amount = prospectiveAmount;
+                    core.market.price = _item.price;
+                    core.market.created = new Date().getTime();
+                    await ctx.db.collection('cores').updateOne({ username: seller, type: coreType }, { $set: { market: core.market } });
+                    webhook4('Cores Listing Updated', core.type, core.market.amount.toString(), core.market.price.toString(), 'Update Listing', core.market.seller);
+                } else {
+                    core.market.listed = true;
+                    core.market.amount = prospectiveAmount;
+                    core.market.price = _item.price;
+                    core.market.seller = seller;
+                    core.market.created = new Date().getTime();
+                    await ctx.db.collection('cores').updateOne({ username: seller, type: coreType }, { $set: { market: core.market } });
+                    webhook4('New Core Listing', core.type, core.market.amount.toString(), core.market.price.toString(), 'New Listing', core.market.seller);
+                }
+                marketplaceLog('create', core.type, core.type, null, seller, core.market.price, null, core.type, core.market.amount);
+            } else {
+                console.log('Core not found');
+                return;
+            }
         } else {
             const VALID_ITEM_COLLECTIONS = ['items'];
             if (!VALID_ITEM_COLLECTIONS.includes(_item.type)) {
@@ -189,6 +229,25 @@ async function cancelItem(_item, seller) {
             }
         }
 
+        if (isValidCoreType(_item.type)) {
+            const coreType = _item.type.toLowerCase();
+            let core = await ctx.db.collection('cores').findOne({ username: seller, type: coreType, 'market.amount': { $gt: 0 } });
+            if (core) {
+                core.market.listed = false;
+                core.market.amount = 0;
+                core.market.price = 0;
+                core.market.seller = null;
+                core.market.created = 0;
+                await ctx.db.collection('cores').updateOne({ username: seller, type: coreType }, { $set: { market: core.market } });
+                webhook4('Cores Listing Cancelled', core.type, '0', '0', 'Cancel Listing', seller);
+                marketplaceLog('cancel', core.type, core.type, null, seller, 0, null, core.type, 0);
+                return;
+            } else {
+                console.log('Core not found');
+                return;
+            }
+        }
+
         const VALID_ITEM_COLLECTIONS = ['items'];
         if (!VALID_ITEM_COLLECTIONS.includes(_item.type)) {
             console.warn(`[NFT] cancelItem rejected: invalid type '${_item.type}' from ${seller}`);
@@ -229,9 +288,16 @@ async function purchaseItem(memo, price, buyer) {
             await sendTransaction(buyer, price, `Refund: ${reason}`);
         };
 
-        if (memo.type.includes('relics') || memo.type.includes('consumable')) {
-            const collectionName = memo.type.includes('relics') ? 'relics' : 'consumables';
-            let item = await ctx.db.collection(collectionName).findOne({ username: memo.seller, type: memo.type, amount: { $gt: 0 } });
+        if (memo.type.includes('relics') || memo.type.includes('consumable') || isValidCoreType(memo.type)) {
+            const isCore = isValidCoreType(memo.type);
+            if (isCore && !(await isColonyBetaAllowed(ctx.db, buyer))) {
+                refundReason = 'Colonies is in closed beta';
+                await refundBuyer(refundReason);
+                return;
+            }
+            const collectionName = memo.type.includes('relics') ? 'relics' : (isCore ? 'cores' : 'consumables');
+            const normalizedType = isCore ? memo.type.toLowerCase() : memo.type;
+            let item = await ctx.db.collection(collectionName).findOne({ username: memo.seller, type: normalizedType, amount: { $gt: 0 } });
 
             if (!item) {
                 refundReason = `${collectionName.charAt(0).toUpperCase() + collectionName.slice(1)} not found`;
@@ -239,7 +305,7 @@ async function purchaseItem(memo, price, buyer) {
                 return;
             }
 
-            if (!item.market.listed) {
+            if (!item.market || !item.market.listed) {
                 refundReason = `${collectionName.charAt(0).toUpperCase() + collectionName.slice(1)} not listed`;
                 await refundBuyer(refundReason);
                 return;
@@ -250,16 +316,16 @@ async function purchaseItem(memo, price, buyer) {
             // `$inc: { amount: -memo.amount }` debit — a value-minting exploit. Coerce once, then use
             // the sanitized number everywhere downstream.
             const qty = Number(memo.amount);
-            if (!Number.isFinite(qty) || qty <= 0) {
+            if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) {
                 refundReason = `Invalid ${collectionName} purchase amount`;
                 await refundBuyer(refundReason);
                 return;
             }
             memo.amount = qty;
 
-            let item_price = parseFloat(item.market.price.split(' ')[0]);
-            let amount = parseFloat(price.split(' ')[0]);
-            let _total = (item_price * memo.amount).toFixed(3);
+            let item_price = parseFloat(String(item.market.price).split(' ')[0]);
+            let amount = parseFloat(String(price).split(' ')[0]);
+            let _total = parseFloat((item_price * memo.amount).toFixed(3));
 
             if (amount < _total) {
                 refundReason = `Not enough Hive sent to purchase ${collectionName}`;
@@ -281,7 +347,7 @@ async function purchaseItem(memo, price, buyer) {
 
             try {
                 await ctx.db.collection(collectionName).updateOne(
-                    { username: memo.seller, type: memo.type },
+                    { username: memo.seller, type: normalizedType },
                     {
                         $inc: { amount: -memo.amount },
                         $set: memo.amount < item.market.amount
@@ -291,8 +357,14 @@ async function purchaseItem(memo, price, buyer) {
                 );
 
                 await ctx.db.collection(collectionName).updateOne(
-                    { username: memo.buyer, type: memo.type },
-                    { $inc: { amount: memo.amount } },
+                    { username: memo.buyer, type: normalizedType },
+                    {
+                        $setOnInsert: {
+                            version: 1,
+                            market: { listed: false, amount: 0, price: 0, seller: null, created: 0, expires: 0, sold: 0 },
+                        },
+                        $inc: { amount: memo.amount },
+                    },
                     { upsert: true }
                 );
 

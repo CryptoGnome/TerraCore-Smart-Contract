@@ -59,6 +59,21 @@ async function handleOperation(operation, blockId, trxId) {
         console.log(`[SC] quest-collect: ${user} quest=${data.quest_id}`);
         await sendTransaction(user, 'collect', data.quest_id, blockId, trxId);
     }
+
+    if (operation[0] === 'custom_json' && operation[1].id === 'terracore_colony_collect') {
+        const user = extractUser(operation[1]);
+        if (!user) return;
+        let data = {};
+        try {
+            data = JSON.parse(operation[1].json || '{}');
+        } catch {
+            console.warn(`[SC] colony-collect: invalid JSON from ${user}`);
+            return;
+        }
+        const planet = (typeof data.planet === 'string' && data.planet.trim()) ? data.planet.trim().toLowerCase() : 'all';
+        console.log(`[SC] colony-collect: ${user} planet=${planet}`);
+        await sendTransaction(user, 'colony_collect', planet, blockId, trxId);
+    }
 }
 
 module.exports = { handleOperation };

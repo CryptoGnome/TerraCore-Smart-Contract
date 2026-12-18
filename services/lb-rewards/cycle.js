@@ -10,12 +10,14 @@ const {
     sweepOrderBook,
     burnToken,
     chunkTransferMany,
+    issueManyToken,
     broadcastOp,
     createSellOrder,
     cancelSellOrder,
     buildProgressiveSellLadder,
     toRawAmount,
 } = require('../../shared/hivedex');
+const { COLONY_COSTS, getPlanet } = require('../../shared/colonies-config');
 var seedrandom = require('seedrandom');
 
 const FLUX_ORDER_EXPIRY_BLOCKS = 201600; // ~7 days at 28,800 Hive blocks/day
@@ -696,24 +698,223 @@ async function cleanupExpiredQuests() {
     }
 }
 
+// ─── Colonies Weekly 70% Pool & 5% Jackpot Settlement ─────────────────────────
+
+async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyToken = issueManyToken } = {}) {
+    try {
+        const db = dbOverride || ctx.client.db('terracore');
+        const weeksCol = db.collection('colony-weeks');
+        const entriesCol = db.collection('colony-week-entries');
+
+        // Find any prior open week whose Sunday 00:00 UTC end time has passed
+        const dueWeeks = await weeksCol.find({ status: 'open', week_end: { $lte: now } }).sort({ week_start: 1 }).toArray();
+        if (dueWeeks.length === 0) return [];
+
+        const settledResults = [];
+
+        for (const week of dueWeeks) {
+            // Atomically claim week so concurrent restarts can never double-pay
+            const lock = await weeksCol.findOneAndUpdate(
+                { _id: week._id, status: 'open' },
+                { $set: { status: 'settling', settling_started_at: now } }
+            );
+            const lockedDoc = lock && (lock.value !== undefined ? lock.value : lock);
+            if (!lockedDoc) continue;
+
+            const totalBurned = Number(week.total_scrap_burned || 0);
+            const poolScrap = Math.floor(totalBurned * COLONY_COSTS.poolShare);
+            const entries = await entriesCol
+                .find({ week_id: week._id })
+                .sort({ username: 1, planet: 1 })
+                .toArray();
+
+            const totalScore = entries.reduce((sum, e) => sum + Number(e.score || 0), 0);
+            const totalTickets = entries.reduce((sum, e) => sum + Number(e.tickets || 0), 0);
+
+            if (poolScrap <= 0 || entries.length === 0 || (totalScore <= 0 && totalTickets <= 0)) {
+                await weeksCol.updateOne(
+                    { _id: week._id },
+                    {
+                        $set: {
+                            status: 'settled',
+                            pool_scrap: poolScrap,
+                            jackpot_scrap: 0,
+                            share_pool_scrap: 0,
+                            jackpot_winner: null,
+                            payout_count: 0,
+                            payout_total: 0,
+                            payout_trx_ids: [],
+                            settled_at: Date.now(),
+                        },
+                    }
+                );
+                console.log(`[ColonyPool] Week ${week._id} settled with 0 payouts (burn=${totalBurned}, entries=${entries.length})`);
+                settledResults.push({ weekId: week._id, poolScrap: 0, payouts: 0 });
+                continue;
+            }
+
+            const jackpotScrap = Math.floor(poolScrap * COLONY_COSTS.jackpotShare);
+            const sharePoolScrap = poolScrap - jackpotScrap;
+
+            // 1. Seeded weighted jackpot draw across entries (by tickets)
+            let jackpotWinner = null;
+            if (jackpotScrap > 0 && totalTickets > 0) {
+                const rng = seedrandom(`colony-jackpot:${week._id}:${totalBurned}:${totalTickets}`);
+                let roll = rng() * totalTickets;
+                for (const e of entries) {
+                    const t = Number(e.tickets || 0);
+                    if (t <= 0) continue;
+                    roll -= t;
+                    if (roll <= 0) {
+                        jackpotWinner = {
+                            username: e.username,
+                            planet: e.planet,
+                            tickets: t,
+                            total_tickets: totalTickets,
+                            amount: jackpotScrap,
+                        };
+                        break;
+                    }
+                }
+                if (!jackpotWinner) {
+                    const fallback = entries.find(e => Number(e.tickets || 0) > 0);
+                    if (fallback) {
+                        jackpotWinner = {
+                            username: fallback.username,
+                            planet: fallback.planet,
+                            tickets: Number(fallback.tickets || 0),
+                            total_tickets: totalTickets,
+                            amount: jackpotScrap,
+                        };
+                    }
+                }
+            }
+
+            // 2. Aggregate score per player for 95% pro-rata split
+            const scoreByUser = new Map();
+            for (const e of entries) {
+                const sc = Number(e.score || 0);
+                if (sc <= 0) continue;
+                scoreByUser.set(e.username, (scoreByUser.get(e.username) || 0) + sc);
+            }
+
+            const payoutByUser = new Map();
+            if (sharePoolScrap > 0 && totalScore > 0) {
+                for (const [username, userScore] of scoreByUser.entries()) {
+                    const share = Math.floor((sharePoolScrap * userScore) / totalScore);
+                    if (share > 0) payoutByUser.set(username, share);
+                }
+            }
+            if (jackpotWinner && jackpotWinner.amount > 0) {
+                payoutByUser.set(
+                    jackpotWinner.username,
+                    (payoutByUser.get(jackpotWinner.username) || 0) + jackpotWinner.amount
+                );
+            }
+
+            const recipients = Array.from(payoutByUser.entries())
+                .filter(([, amt]) => amt > 0)
+                .sort((a, b) => a[0].localeCompare(b[0]))
+                .map(([to, amount]) => [to, amount]);
+
+            const payoutTotal = recipients.reduce((s, [, amt]) => s + amt, 0);
+
+            // Hard safety invariant: minted total can NEVER exceed 70% of colony burn
+            if (payoutTotal > poolScrap) {
+                throw new Error(`[ColonyPool] Refusing payout: payoutTotal (${payoutTotal}) > poolScrap (${poolScrap})`);
+            }
+
+            let trxIds = [];
+            if (recipients.length > 0) {
+                const res = await _issueManyToken({
+                    hive: ctx.hive,
+                    wif: ctx.wif,
+                    account: 'terracore',
+                    symbol: 'SCRAP',
+                    recipients,
+                    memo: `colony_pool_${week._id}`,
+                    delayMs: 3000,
+                });
+                trxIds = res.map(r => r?.result?.id || null).filter(Boolean);
+            }
+
+            await weeksCol.updateOne(
+                { _id: week._id },
+                {
+                    $set: {
+                        status: 'settled',
+                        pool_scrap: poolScrap,
+                        jackpot_scrap: jackpotScrap,
+                        share_pool_scrap: sharePoolScrap,
+                        jackpot_winner: jackpotWinner,
+                        payout_count: recipients.length,
+                        payout_total: payoutTotal,
+                        payout_trx_ids: trxIds,
+                        settled_at: Date.now(),
+                    },
+                }
+            );
+
+            // Announce weekly pool & jackpot winner in Discord (best-effort)
+            const hookUrl = process.env.SC_DISCORD_WEBHOOK_3 || process.env.SC_DISCORD_WEBHOOK;
+            if (hookUrl && jackpotWinner) {
+                const pl = getPlanet(jackpotWinner.planet);
+                const planetLabel = pl ? pl.name : jackpotWinner.planet;
+                try {
+                    await fetchWithTimeout(hookUrl, 8000, {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            embeds: [{
+                                title: `🏆 Weekly Colony Pool Settled (${week._id})`,
+                                color: 0xfbbf24,
+                                description: `**@${jackpotWinner.username}**'s **${planetLabel}** colony won the 5% Weekly Jackpot of **${jackpotWinner.amount.toLocaleString()} SCRAP**!`,
+                                fields: [
+                                    { name: 'Total Pool (70% Burn)', value: `${payoutTotal.toLocaleString()} SCRAP`, inline: true },
+                                    { name: 'Colony Runners Paid', value: String(recipients.length), inline: true },
+                                    { name: 'Winning Tickets', value: `${Number(jackpotWinner.tickets).toFixed(2)} / ${Number(totalTickets).toFixed(2)}`, inline: true },
+                                ],
+                                timestamp: new Date().toISOString(),
+                            }],
+                        }),
+                    });
+                } catch (hookErr) {
+                    console.warn('[ColonyPool] Discord webhook failed:', hookErr.message);
+                }
+            }
+
+            console.log(`[ColonyPool] Week ${week._id} settled: ${payoutTotal} SCRAP paid to ${recipients.length} players (jackpot=${jackpotWinner?.username || 'none'})`);
+            settledResults.push({ weekId: week._id, poolScrap, payoutTotal, payouts: recipients.length, jackpotWinner, trxIds });
+        }
+
+        return settledResults;
+    } catch (err) {
+        logError('LB_COLONY_POOL_FAIL', err, { fn: 'settleColonyWeek', service: 'LB' });
+        return [];
+    }
+}
+
 // ─── Main Cycle ───────────────────────────────────────────────────────────────
 
 async function runCycle() {
-    console.log('\n[1/5] Managing FLUX...');
+    console.log('\n[1/6] Managing FLUX...');
     await manageFlux();
 
-    console.log('\n[2/5] Distributing rewards...');
+    console.log('\n[2/6] Distributing rewards...');
     await getRewards();
 
-    console.log('\n[3/5] Distributing revenue...');
+    console.log('\n[3/6] Distributing revenue...');
     await distributeRevenue();
 
-    console.log('\n[4/5] Updating quest oracle...');
+    console.log('\n[4/6] Updating quest oracle...');
     await updateQuestOracle();
 
-    console.log('\n[5/5] Generating quest board + cleanup...');
+    console.log('\n[5/6] Generating quest board + cleanup...');
     await generateQuestBoard();
     await cleanupExpiredQuests();
+
+    console.log('\n[6/6] Settling weekly Colony SCRAP pool...');
+    await settleColonyWeek();
 }
 
-module.exports = { runCycle, generateQuestBoard, manageFlux, getRewards, distributeRevenue, updateQuestOracle };
+module.exports = { runCycle, generateQuestBoard, manageFlux, getRewards, distributeRevenue, updateQuestOracle, settleColonyWeek };

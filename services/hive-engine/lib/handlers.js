@@ -2,6 +2,13 @@ const { sendTransaction } = require('./queue');
 const { storeHash, storeRejectedHash, checkHash } = require('./hashes');
 const { bossFight, getExpectedFluxCost } = require('./boss');
 const { startQuest } = require('./quests');
+const {
+    foundColony,
+    startColonyShift,
+    attachReactorBoost,
+    upgradeColonyBuilding,
+    fuseColonyCore,
+} = require('./colonies');
 const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
 const { fromRawAmount } = require('../../../shared/hivedex');
@@ -47,16 +54,71 @@ async function handleHiveDexEvent(ev) {
                     if (!result) console.warn(`[HiveDEX] quest-start failed for ${from}`);
                 })
                 .catch(err => logError('HE_QUEST_START_FAIL', err, { fn: 'startQuest', username: from, service: 'HE' }));
+        } else if (event == 'terracore_colony_found') {
+            const planetSlug = hashStore.split('-')[1];
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-found skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await foundColony(from, planetSlug, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_shift') {
+            const memoParts = hashStore.split('-');
+            const planetSlug = memoParts[1];
+            const shiftType = memoParts[2];
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-shift skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            // Await synchronously so a bundled op_index+1 Reactor FLUX burn sees active_shift immediately.
+            await startColonyShift(from, planetSlug, shiftType, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_upgrade') {
+            const memoParts = hashStore.split('-');
+            const planetSlug = memoParts[1];
+            const buildingKey = memoParts[2];
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-upgrade skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await upgradeColonyBuilding(from, planetSlug, buildingKey, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_fuse') {
+            const memoParts = hashStore.split('-');
+            const planetSlug = memoParts[1];
+            const qty = memoParts[2] ? parseInt(memoParts[2], 10) : 1;
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-fuse skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await fuseColonyCore(from, planetSlug, qty, quantity, ev.tx_id);
         } else {
             console.log('[HiveDEX] Unknown SCRAP burn event: ' + event);
         }
         return;
     }
 
-    // FLUX burned → boss fight
+    // FLUX burned → colony reactor boost OR boss fight
     if (ev.kind === 'token.burned' && symbol === 'FLUX') {
         const rawMemo = details.memo;
         if (!rawMemo) return;
+
+        if (typeof rawMemo === 'string' && rawMemo.startsWith('terracore_colony_reactor-')) {
+            const planetSlug = rawMemo.split('-')[1];
+            const dedupKey = dedupId || rawMemo;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-reactor skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(rawMemo, from, parseFloat(quantity), dedupKey);
+            await attachReactorBoost(from, planetSlug, quantity, ev.tx_id);
+            return;
+        }
 
         let memoObj = null;
         if (typeof rawMemo === 'object') {

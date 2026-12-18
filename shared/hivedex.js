@@ -213,6 +213,17 @@ async function getBalance(account, symbol, precision, opts) {
     return parseFloat(fromRawAmount(raw, prec));
 }
 
+async function getStakeRaw(account, symbol, opts) {
+    const data = await getBalances(account, opts);
+    return data?.staked?.[symbol] || '0';
+}
+
+async function getStake(account, symbol, precision, opts) {
+    const prec = precision ?? TOKEN_PRECISION[symbol] ?? 8;
+    const raw = await getStakeRaw(account, symbol, opts);
+    return parseFloat(fromRawAmount(raw, prec));
+}
+
 async function getMarkets(opts) {
     return rpcGet('/v1/markets', opts);
 }
@@ -557,7 +568,8 @@ async function transferToken({ hive, wif, account = 'terracore', symbol, to, amo
  * Split recipients into `token.transfer_many` payload chunks obeying both the
  * HiveDEX 200-recipient cap and the 8192-byte UTF-8 custom_json cap.
  */
-function chunkTransferMany({
+function chunkBatchOp({
+    op,
     symbol,
     recipients,
     memo,
@@ -578,14 +590,14 @@ function chunkTransferMany({
             throw new TypeError(`Invalid recipient at index ${idx}: ${to}`);
         }
         if (to === 'null') {
-            throw new Error(`HiveDEX token.transfer_many rejects to="null" at index ${idx}; use burnToken instead`);
+            throw new Error(`HiveDEX ${op} rejects to="null" at index ${idx}; use burnToken instead`);
         }
         const rawAmount = validatePositiveRaw(isRaw ? amt : toRawAmount(amt, prec), `recipients[${idx}].amount`);
         return [to, rawAmount];
     });
 
     const buildPayload = (chunk) => {
-        const p = { op: 'token.transfer_many', symbol, recipients: chunk };
+        const p = { op, symbol, recipients: chunk };
         if (memo !== undefined && memo !== null && memo !== '') {
             p.memo = String(memo);
         }
@@ -624,6 +636,14 @@ function chunkTransferMany({
     return payloads;
 }
 
+function chunkTransferMany(opts) {
+    return chunkBatchOp({ ...opts, op: 'token.transfer_many' });
+}
+
+function chunkIssueMany(opts) {
+    return chunkBatchOp({ ...opts, op: 'token.issue_many' });
+}
+
 async function transferManyToken({
     hive,
     wif,
@@ -636,6 +656,30 @@ async function transferManyToken({
     delayMs = 3000,
 }) {
     const chunks = chunkTransferMany({ symbol, recipients, memo, precision, isRaw });
+    const results = [];
+    for (let i = 0; i < chunks.length; i++) {
+        const payload = chunks[i];
+        const result = await broadcastOp({ hive, wif, account, payload });
+        results.push({ payload, result });
+        if (i < chunks.length - 1 && delayMs > 0) {
+            await new Promise(resolve => setTimeout(resolve, delayMs));
+        }
+    }
+    return results;
+}
+
+async function issueManyToken({
+    hive,
+    wif,
+    account = 'terracore',
+    symbol,
+    recipients,
+    memo,
+    precision,
+    isRaw = false,
+    delayMs = 3000,
+}) {
+    const chunks = chunkIssueMany({ symbol, recipients, memo, precision, isRaw });
     const results = [];
     for (let i = 0; i < chunks.length; i++) {
         const payload = chunks[i];
@@ -909,6 +953,8 @@ module.exports = {
     getBalances,
     getBalanceRaw,
     getBalance,
+    getStakeRaw,
+    getStake,
     getMarkets,
     getOpenOrders,
     getEvents,
@@ -921,6 +967,8 @@ module.exports = {
     transferToken,
     chunkTransferMany,
     transferManyToken,
+    chunkIssueMany,
+    issueManyToken,
     burnToken,
     createSellOrder,
     cancelSellOrder,

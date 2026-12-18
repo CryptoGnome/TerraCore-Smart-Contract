@@ -3,6 +3,7 @@ const ctx = require('../context');
 const { claim } = require('./claims');
 const { battle } = require('./combat');
 const { collectQuest } = require('./quests');
+const { collectColonyShifts } = require('./colonies');
 const { logError } = require('../../../shared/error-logger');
 
 async function sendTransaction(username, type, target, blockId, trxId, hash) {
@@ -81,6 +82,9 @@ async function sendTransactions() {
                 }
             } else if (tx.type == 'collect') {
                 await collectQuest(tx.username, tx.target, tx.blockId, tx.trxId);
+                await collection.deleteOne({ _id: tx._id });
+            } else if (tx.type == 'colony_collect') {
+                await collectColonyShifts(tx.username, tx.target, tx.blockId, tx.trxId);
                 await collection.deleteOne({ _id: tx._id });
             }
         }
