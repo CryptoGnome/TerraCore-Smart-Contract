@@ -14,7 +14,8 @@ const {
 } = require('./colonies');
 const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
-const { fromRawAmount } = require('../../../shared/hivedex');
+const { fromRawAmount, toRawAmount } = require('../../../shared/hivedex');
+const { refundFlux } = require('./refunds');
 
 async function handleHiveDexEvent(ev) {
     if (!ev || !ev.kind || !ev.details) return;
@@ -163,6 +164,10 @@ async function handleHiveDexEvent(ev) {
                 memoObj = JSON.parse(rawMemo);
             } catch (err) {
                 logError('HE_HANDLER_FLUX_PARSE', err, { fn: 'handleHiveDexEvent', service: 'HE' });
+                // Boss-fight marker but unreadable memo: the FLUX is burned and no fight can run.
+                if (await checkHash(dedupId)) return;
+                await storeHash(rawMemo, from, 0, dedupId);
+                await refundFlux(from, details.amount, 'Unreadable boss-fight memo', dedupId);
                 return;
             }
         } else {
@@ -177,20 +182,39 @@ async function handleHiveDexEvent(ev) {
                 const expectedFlux = await getExpectedFluxCost(planet, from);
                 console.log(`[HiveDEX] boss-fight: ${from} → ${planet} (${qtyNum} FLUX, expected ${expectedFlux})`);
 
-                if (expectedFlux !== null && qtyNum >= expectedFlux - 1e-6) {
-                    const dedupKey = dedupId || hash;
-                    if (await checkHash(dedupKey)) {
-                        console.warn(`[HiveDEX] duplicate boss-fight skipped: trxId=${dedupKey} user=${from}`);
-                        return;
-                    }
-                    // Store key before fight to prevent replay
-                    await storeHash(hash, from, qtyNum, dedupKey);
-                    bossFight(from, planet, hash)
-                        .then(result => {
-                            console.log(`[HiveDEX] boss-fight result: ${from} → ${planet}:`, result);
-                        })
-                        .catch(err => logError('HE_BOSS_FIGHT_FAIL', err, { fn: 'bossFight', username: from, service: 'HE' }));
+                const dedupKey = dedupId || hash;
+                if (await checkHash(dedupKey)) {
+                    console.warn(`[HiveDEX] duplicate boss-fight skipped: trxId=${dedupKey} user=${from}`);
+                    return;
                 }
+
+                // Paid but no fight possible (unknown/inactive planet, or too little FLUX): the burn
+                // is final, so re-issue all of it. Stored with amount 0 so the API's daily stats
+                // don't count FLUX that was handed back.
+                if (expectedFlux === null || !(qtyNum >= expectedFlux - 1e-6)) {
+                    const reason = expectedFlux === null
+                        ? `Planet ${planet} is not open for boss fights`
+                        : `Sent ${qtyNum} FLUX, ${planet} costs ${expectedFlux}`;
+                    await storeHash(hash, from, 0, dedupKey);
+                    await refundFlux(from, details.amount, reason, dedupKey);
+                    return;
+                }
+
+                // Store key before fight to prevent replay
+                await storeHash(hash, from, qtyNum, dedupKey);
+                const excessRaw = BigInt(details.amount) - BigInt(toRawAmount(expectedFlux, 8));
+                bossFight(from, planet, hash)
+                    .then(async result => {
+                        console.log(`[HiveDEX] boss-fight result: ${from} → ${planet}:`, result);
+                        if (result && result.rejected) {
+                            // No fight (cooldown, level/access, unknown player): refund everything.
+                            await refundFlux(from, details.amount, result.reason, dedupKey);
+                        } else if (excessRaw > 0n) {
+                            // Fight happened: refund only what was paid above the planet's cost.
+                            await refundFlux(from, excessRaw.toString(), `Overpaid ${qtyNum} FLUX, ${planet} costs ${expectedFlux}`, dedupKey);
+                        }
+                    })
+                    .catch(err => logError('HE_BOSS_FIGHT_FAIL', err, { fn: 'bossFight', username: from, service: 'HE' }));
             }
         } catch (err) {
             logError('HE_HANDLER_FLUX_PARSE', err, { fn: 'handleHiveDexEvent', service: 'HE' });

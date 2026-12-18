@@ -35,6 +35,7 @@ const CODES = {
     HE_HANDLER_FLUX_PARSE:     { description: 'Error parsing FLUX burn memo/payload',      severity: SEVERITY.WARN  },
     HE_QUEUE_TX_FAIL:          { description: 'HE sendTransactions() threw unexpectedly',  severity: SEVERITY.ERROR },
     HE_BOSS_FIGHT_FAIL:        { description: 'bossFight() threw an unexpected error',     severity: SEVERITY.ERROR },
+    HE_FLUX_REFUND_FAIL:       { description: 'Boss-fight FLUX refund (token.issue) failed', severity: SEVERITY.ERROR },
     HE_UPGRADE_FAIL:           { description: 'Stat upgrade threw an unexpected error',    severity: SEVERITY.ERROR },
     HE_FORGE_FAIL:             { description: 'Item forge threw an unexpected error',      severity: SEVERITY.ERROR },
     HE_QUEST_FAIL:             { description: 'HE quest processing failed',                severity: SEVERITY.ERROR },

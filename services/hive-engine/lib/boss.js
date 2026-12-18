@@ -136,6 +136,9 @@ async function issue(username, type, amount, rarity, planet) {
     }
 }
 
+// Returns true (crate/consumable drop) or false (missed: relics, or an unexpected error after the
+// cooldown slot was claimed). Returns { rejected, reason } when no fight happened at all, so the
+// caller can refund the burned FLUX.
 async function bossFight(username, _planet, seed) {
     if (Date.now() - configLastLoaded > CONFIG_TTL) {
         await refreshPlanetConfig();
@@ -146,12 +149,12 @@ async function bossFight(username, _planet, seed) {
 
         if (!user) {
             console.log('User: ' + username + ' does not exist');
-            return false;
+            return { rejected: true, reason: 'Player does not exist' };
         }
 
         if (!planetConfig[_planet]) {
             console.error(`[HE] bossFight: invalid planet '${_planet}' for user ${username}`);
-            return false;
+            return { rejected: true, reason: `Planet ${_planet} is not open for boss fights` };
         }
 
         const luck  = user.stats.luck;
@@ -159,8 +162,11 @@ async function bossFight(username, _planet, seed) {
         let found = false;
         let index = 0;
 
-        for (let i = 0; i < user.boss_data.length; i++) {
-            if (user.boss_data[i].name == _planet && level >= user.boss_data[i].level) {
+        // boss_data is written by the API's /planets_new the first time a player opens the planets page;
+        // a player who never has gets no access (and a refund) instead of a TypeError with the FLUX lost.
+        const bossData = Array.isArray(user.boss_data) ? user.boss_data : [];
+        for (let i = 0; i < bossData.length; i++) {
+            if (bossData[i].name == _planet && level >= bossData[i].level) {
                 found = true;
                 index = i;
             }
@@ -168,7 +174,7 @@ async function bossFight(username, _planet, seed) {
 
         if (!found) {
             console.log('User: ' + username + ' does not have access to planet: ' + _planet);
-            return false;
+            return { rejected: true, reason: `No access to ${_planet} (level too low or planet not unlocked)` };
         }
 
         // Atomically claim the cooldown slot, grant experience, and set lastBattle.
@@ -191,7 +197,7 @@ async function bossFight(username, _planet, seed) {
 
         if (!reserved.value) {
             console.log('User: ' + username + ' already battled boss in the last 4 hours');
-            return false;
+            return { rejected: true, reason: `${_planet} boss is on its 4h cooldown` };
         }
 
         const rng  = seedrandom(seed + '-boss');
