@@ -3,6 +3,8 @@ const ctx = require('../context');
 const { webhook2 } = require('./webhooks');
 const { mintFLUX } = require('./economy');
 const { salvageValue } = require('./crate-loot');
+const { GEAR_SLOTS, COLONY_COSTS } = require('../../../shared/colonies-config');
+const { creditCore } = require('../../hive-engine/lib/colonies');
 
 function handleMongoError(err) {
     if (err instanceof MongoTopologyClosedError) {
@@ -65,6 +67,11 @@ async function equipItem(username, item_number) {
                     await new Promise(resolve => setTimeout(resolve, 1000));
                 }
 
+                if (!GEAR_SLOTS.includes(item.type) || item.is_artifact) {
+                    console.log(`User: ${username} item #${item_number} type '${item.type}' cannot be equipped`);
+                    return;
+                }
+
                 if (item.salvaged) {
                     console.log(`User: ${username} item has already been salvaged, cannot equip!`);
                     return;
@@ -76,6 +83,7 @@ async function equipItem(username, item_number) {
                     item_equipped: true,
                     rarity: item.rarity,
                     level: item.level || 1,
+                    colony_set: item.colony_set || null,
                     attributes: item.attributes
                 };
 
@@ -172,6 +180,44 @@ async function salvageNFT(username, item_number) {
         if (item.owner != username) {
             console.log('Item: ' + item_number + ' does not belong to user: ' + username);
             return false;
+        }
+        if (item.is_artifact || item.type === 'artifact') {
+            console.log('Item: ' + item_number + ' is a Legendary Artifact and cannot be salvaged');
+            return false;
+        }
+
+        // Colony Gear NEVER salvages into FLUX — returns 50% of Cores invested.
+        if (item.colony_set || item.edition === 'Colony') {
+            if (item.salvaged == true) {
+                console.log('Item: ' + item_number + ' has already been salvaged');
+                return false;
+            }
+            const lock = await collection.updateOne(
+                { item_number: item_number, owner: username, salvaged: { $ne: true } },
+                { $set: { salvaged: true, equiped: false, owner: null, market: { listed: false, price: 0 } } }
+            );
+            if (lock.modifiedCount === 0) return false;
+
+            const refunded = {};
+            const invested = item.cores_invested || {};
+            for (const [coreType, qty] of Object.entries(invested)) {
+                const back = Math.floor(Number(qty || 0) * COLONY_COSTS.salvageCoreReturn);
+                if (back > 0) {
+                    await creditCore(ctx.db, username, coreType, back);
+                    refunded[coreType] = back;
+                }
+            }
+            await ctx.db.collection('salvage-log').insertOne({
+                username,
+                item_number,
+                value: 0,
+                cores_refunded: refunded,
+                colony_set: item.colony_set || null,
+                time: Date.now(),
+            });
+            console.log(`[NFT] colony salvage: ${username} salvaged #${item_number} (${item.name}) for Cores:`, refunded);
+            webhook2('Colony Gear #' + item_number + ' Salvaged', `User: ${username} salvaged ${item.rarity} ${item.name} for 50% Cores (${JSON.stringify(refunded)})`, '#22d3ee');
+            return true;
         }
 
         let value = salvageValue(item.attributes);

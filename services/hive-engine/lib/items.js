@@ -39,6 +39,9 @@ async function applyItemStats(username) {
         if ((item.level || 1) !== correctLevel) {
             result.items[itemName].level = correctLevel;
         }
+        if (originalItem.colony_set && result.items[itemName].colony_set !== originalItem.colony_set) {
+            result.items[itemName].colony_set = originalItem.colony_set;
+        }
     }
     await ctx.db.collection('players').updateOne({ username: username }, { $set: { items: result.items } });
 }
@@ -55,6 +58,10 @@ async function upgradeItem(username, item_number, quantity) {
         }
         if (item.owner != username) {
             console.log('Item: ' + item_number + ' does not belong to: ' + username);
+            return false;
+        }
+        if (item.is_artifact || item.type === 'artifact') {
+            console.log('Item: ' + item_number + ' is an Artifact and cannot be forged');
             return false;
         }
 

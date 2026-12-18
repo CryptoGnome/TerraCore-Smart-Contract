@@ -8,6 +8,9 @@ const {
     attachReactorBoost,
     upgradeColonyBuilding,
     fuseColonyCore,
+    craftColonyGear,
+    upgradeColonyGearRarity,
+    brewColonyPotion,
 } = require('./colonies');
 const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
@@ -97,6 +100,37 @@ async function handleHiveDexEvent(ev) {
             }
             await storeHash(hashStore, from, quantity, dedupKey);
             await fuseColonyCore(from, planetSlug, qty, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_craft') {
+            const memoParts = hashStore.split('-');
+            const planetSlug = memoParts[1];
+            const slot = memoParts[2];
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-craft skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await craftColonyGear(from, planetSlug, slot, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_rarity') {
+            const memoParts = hashStore.split('-');
+            const itemNumber = parseInt(memoParts[1], 10);
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-rarity skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await upgradeColonyGearRarity(from, itemNumber, quantity, ev.tx_id);
+        } else if (event == 'terracore_colony_brew') {
+            const memoParts = hashStore.split('-');
+            const planetSlug = memoParts[1];
+            const dedupKey = dedupId || hashStore;
+            if (await checkHash(dedupKey)) {
+                console.warn(`[HiveDEX] duplicate colony-brew skipped: trxId=${dedupKey} user=${from}`);
+                return;
+            }
+            await storeHash(hashStore, from, quantity, dedupKey);
+            await brewColonyPotion(from, planetSlug, quantity, ev.tx_id);
         } else {
             console.log('[HiveDEX] Unknown SCRAP burn event: ' + event);
         }
@@ -140,10 +174,10 @@ async function handleHiveDexEvent(ev) {
             if (memoHash == 'terracore_boss_fight') {
                 const { hash, planet } = memoObj;
                 const qtyNum = parseFloat(quantity);
-                const expectedFlux = await getExpectedFluxCost(planet);
-                console.log(`[HiveDEX] boss-fight: ${from} → ${planet} (${qtyNum} FLUX)`);
+                const expectedFlux = await getExpectedFluxCost(planet, from);
+                console.log(`[HiveDEX] boss-fight: ${from} → ${planet} (${qtyNum} FLUX, expected ${expectedFlux})`);
 
-                if (expectedFlux !== null && expectedFlux == qtyNum) {
+                if (expectedFlux !== null && qtyNum >= expectedFlux - 1e-6) {
                     const dedupKey = dedupId || hash;
                     if (await checkHash(dedupKey)) {
                         console.warn(`[HiveDEX] duplicate boss-fight skipped: trxId=${dedupKey} user=${from}`);

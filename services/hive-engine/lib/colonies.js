@@ -1,4 +1,5 @@
 const crypto = require('crypto');
+const seedrandom = require('seedrandom');
 const ctx = require('../context');
 const {
     COLONY_SHIFT_DURATION_MS,
@@ -7,22 +8,144 @@ const {
     COLONY_BUILDINGS,
     COLONY_SHIFTS,
     COLONY_PLANETS,
+    GEAR_SLOTS,
     getPlanet,
+    getPlanetBySetKey,
+    getGearTemplate,
     calcFoundCost,
     calcShiftCost,
     calcFuseCost,
     calcUpgradeCost,
     calcReactorFluxCost,
     calcReactorBonus,
+    calcCraftCost,
+    calcRarityUpgradeCost,
+    calcPotionBrewCost,
     getWeekBounds,
     getColonyOracle,
     isColonyBetaAllowed,
 } = require('../../../shared/colonies-config');
+const { getPlayerLandmarks, recordCodexDiscovery } = require('../../../shared/colony-bonuses');
+const { rollItemRarity, rollItemAttributes } = require('../../nft/lib/crate-loot');
 const { getStake } = require('../../../shared/hivedex');
 const { logError } = require('../../../shared/error-logger');
 
+const ALL_ATTR_KEYS = ['damage', 'defense', 'engineering', 'dodge', 'crit', 'luck'];
+const RARITY_INDEX_MAP = { common: 1, uncommon: 2, rare: 3, epic: 4, legendary: 6 };
+
 function getTodayDateString() {
     return new Date().toISOString().split('T')[0];
+}
+
+async function allocateItemNumber(db) {
+    const res = await db.collection('item-count').findOneAndUpdate(
+        { supply: 'total' },
+        { $inc: { count: 1 } },
+        { upsert: true, returnDocument: 'after', returnOriginal: false }
+    );
+    const doc = res && (res.value !== undefined ? res.value : res);
+    let num = doc && Number.isInteger(doc.count) ? doc.count : null;
+    if (!num) {
+        const fresh = await db.collection('item-count').findOne({ supply: 'total' });
+        num = fresh ? fresh.count : 1;
+    }
+    // Defensive check against any non-atomic crate mint collision
+    while (await db.collection('items').findOne({ item_number: num })) {
+        const retry = await db.collection('item-count').findOneAndUpdate(
+            { supply: 'total' },
+            { $inc: { count: 1 } },
+            { upsert: true, returnDocument: 'after', returnOriginal: false }
+        );
+        const rDoc = retry && (retry.value !== undefined ? retry.value : retry);
+        num = (rDoc && rDoc.count) ? rDoc.count : (num + 1);
+    }
+    return num;
+}
+
+async function allocateSerial(db, templateId) {
+    const res = await db.collection('colony-serials').findOneAndUpdate(
+        { _id: Number(templateId) },
+        { $inc: { count: 1 } },
+        { upsert: true, returnDocument: 'after', returnOriginal: false }
+    );
+    const doc = res && (res.value !== undefined ? res.value : res);
+    if (doc && Number.isInteger(doc.count)) return doc.count;
+    const fresh = await db.collection('colony-serials').findOne({ _id: Number(templateId) });
+    return fresh ? fresh.count : 1;
+}
+
+function rollSingleAttrValue(attr, rarityIndex, rng) {
+    const base = rng() * (rarityIndex - 0.10 * rarityIndex) + 0.10 * rarityIndex;
+    return (attr === 'damage' || attr === 'defense') ? base * 10 : base;
+}
+
+/**
+ * Roll Colony Gear attributes matching crate-loot.js scale, guaranteeing `forcedStat`
+ * first when defined (Oceana=defense, Celestia=damage, Arborealis=crit, Neptolith=dodge, Solisar=luck).
+ */
+function rollColonyGearAttributes(slot, rarity, forcedStat, rng) {
+    if (!forcedStat) {
+        return rollItemAttributes(slot, rarity, rng);
+    }
+    let rarityIndex = 1;
+    if (rarity === 'uncommon') rarityIndex = 2;
+    else if (rarity === 'rare') rarityIndex = 3;
+    else if (rarity === 'epic') rarityIndex = (Math.floor(rng() * 100) + 1) <= 50 ? 4 : 5;
+    else if (rarity === 'legendary') rarityIndex = 6;
+
+    const pool = [...ALL_ATTR_KEYS];
+    const chosen = [forcedStat];
+    const idx = pool.indexOf(forcedStat);
+    if (idx >= 0) pool.splice(idx, 1);
+
+    for (let i = 1; i < rarityIndex && pool.length > 0; i++) {
+        const pick = Math.floor(rng() * pool.length);
+        chosen.push(pool[pick]);
+        pool.splice(pick, 1);
+    }
+
+    const attributes = { damage: 0, defense: 0, engineering: 0, dodge: 0, crit: 0, luck: 0 };
+    for (const attr of chosen) {
+        attributes[attr] = rollSingleAttrValue(attr, rarityIndex, rng);
+    }
+    return { rarity_index: rarityIndex, attributes, att_count: chosen.length };
+}
+
+/**
+ * Upgrade Colony Gear attributes to a higher rarity while preserving existing stats
+ * and forge-level multipliers (`1.05^(level - 1)`).
+ */
+function upgradeColonyGearAttributes(currentAttrs, fromRarity, toRarity, itemLevel, rng) {
+    const forgeMult = Math.pow(1.05, Math.max(0, (itemLevel || 1) - 1));
+    const oldIndex = Math.max(1, Object.values(currentAttrs || {}).filter(v => Number(v) > 0).length || RARITY_INDEX_MAP[fromRarity] || 1);
+    let newIndex = RARITY_INDEX_MAP[toRarity] || (oldIndex + 1);
+    if (toRarity === 'epic') {
+        newIndex = (Math.floor(rng() * 100) + 1) <= 50 ? 4 : 5;
+    }
+    if (newIndex <= oldIndex) newIndex = Math.min(6, oldIndex + 1);
+
+    const scale = newIndex / oldIndex;
+    const nextAttrs = { damage: 0, defense: 0, engineering: 0, dodge: 0, crit: 0, luck: 0 };
+    const missing = [];
+
+    for (const k of ALL_ATTR_KEYS) {
+        const val = Number(currentAttrs?.[k] || 0);
+        if (val > 0) {
+            nextAttrs[k] = val * scale;
+        } else {
+            missing.push(k);
+        }
+    }
+
+    const toAdd = Math.max(0, newIndex - (ALL_ATTR_KEYS.length - missing.length));
+    for (let i = 0; i < toAdd && missing.length > 0; i++) {
+        const pick = Math.floor(rng() * missing.length);
+        const attr = missing[pick];
+        missing.splice(pick, 1);
+        nextAttrs[attr] = rollSingleAttrValue(attr, newIndex, rng) * forgeMult;
+    }
+
+    return nextAttrs;
 }
 
 async function recordWeeklyBurn(db, scrapAmount, nowMs = Date.now()) {
@@ -71,6 +194,28 @@ async function creditCore(db, username, coreType, qty = 1) {
         },
         { upsert: true }
     );
+    await recordCodexDiscovery(db, username, { core: coreType });
+}
+
+/**
+ * Atomically debit `qty` UNLISTED Cores from `cores` collection.
+ * Returns true if debited, false if player lacks enough unlisted Cores.
+ */
+async function debitAvailableCores(db, username, coreType, qty) {
+    if (!qty || qty <= 0) return true;
+    const col = db.collection('cores');
+    const doc = await col.findOne({ username, type: coreType });
+    if (!doc) return false;
+    const listed = doc.market?.listed ? Number(doc.market.amount || 0) : 0;
+    const available = Number(doc.amount || 0) - listed;
+    if (available < qty) return false;
+
+    const minAmount = listed + qty;
+    const res = await col.updateOne(
+        { username, type: coreType, amount: { $gte: minAmount } },
+        { $inc: { amount: -qty } }
+    );
+    return res.modifiedCount > 0;
 }
 
 async function recordDailyStat(db, incObj) {
@@ -154,7 +299,8 @@ async function foundColony(username, planetSlug, paidAmount, txId, { db: dbOverr
             planet: planet.slug,
             founded_at: now,
             shards: 0,
-            buildings: { command: 1, drill: 1, lab: 1, reactor: 1 },
+            crafted_count: 0,
+            buildings: { command: 1, drill: 1, lab: 1, reactor: 1, landmark: 0 },
             active_shift: null,
             stats: {
                 total_shifts: 0,
@@ -220,7 +366,6 @@ async function startColonyShift(username, planetSlug, shiftType, paidAmount, txI
             return null;
         }
 
-        // Verify staked SCRAP licence live on HiveDEX
         const stakeCheck = await checkLiveStake(player, planet.stake, _getStake);
         if (!stakeCheck.ok) {
             console.warn(`[Colonies] startShift rejected: ${username} staked=${stakeCheck.stake} < required ${planet.stake} for ${planet.slug}`);
@@ -388,7 +533,8 @@ async function upgradeColonyBuilding(username, planetSlug, buildingKey, paidAmou
             return null;
         }
 
-        const currentLevel = colony.buildings?.[buildingKey] || 1;
+        const rawCurrent = colony.buildings?.[buildingKey];
+        const currentLevel = rawCurrent !== undefined && rawCurrent !== null ? rawCurrent : bDef.minLevel;
         const commandLevel = colony.buildings?.command || 1;
         if (currentLevel >= bDef.maxLevel) {
             console.warn(`[Colonies] upgrade rejected: ${buildingKey} already max level ${currentLevel}`);
@@ -409,8 +555,12 @@ async function upgradeColonyBuilding(username, planetSlug, buildingKey, paidAmou
         }
 
         const nextLevel = currentLevel + 1;
+        const filter = (rawCurrent === undefined || rawCurrent === null)
+            ? { _id: colony._id }
+            : { _id: colony._id, [`buildings.${buildingKey}`]: currentLevel };
+
         const res = await coloniesCol.updateOne(
-            { _id: colony._id, [`buildings.${buildingKey}`]: currentLevel },
+            filter,
             {
                 $set: { [`buildings.${buildingKey}`]: nextLevel, updated_at: now },
                 $inc: { 'stats.total_scrap_burned': paid },
@@ -429,6 +579,7 @@ async function upgradeColonyBuilding(username, planetSlug, buildingKey, paidAmou
             planet: planet.slug,
             action: 'upgrade',
             building: buildingKey,
+            landmark_name: buildingKey === 'landmark' ? planet.landmark.name : undefined,
             from_level: currentLevel,
             to_level: nextLevel,
             scrap_burned: paid,
@@ -514,12 +665,386 @@ async function fuseColonyCore(username, planetSlug, rawQty, paidAmount, txId, { 
     }
 }
 
+/**
+ * Stage 2 — Craft a Colony Gear set piece for a chosen planet & slot.
+ * Memo: terracore_colony_craft-<planet>-<slot>
+ */
+async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { db: dbOverride, now = Date.now() } = {}) {
+    const db = dbOverride || ctx.db;
+    try {
+        if (!(await isColonyBetaAllowed(db, username))) {
+            console.warn(`[Colonies] craftGear rejected: ${username} not in colony beta`);
+            return null;
+        }
+        const planet = getPlanet(planetSlug);
+        const normSlot = typeof slot === 'string' ? slot.toLowerCase() : '';
+        if (!planet || !GEAR_SLOTS.includes(normSlot)) {
+            console.warn(`[Colonies] craftGear rejected: invalid planet=${planetSlug} slot=${slot}`);
+            return null;
+        }
+        const template = getGearTemplate(planet.slug, normSlot);
+        if (!template) return null;
+
+        const player = await db.collection('players').findOne({ username });
+        if (!player) return null;
+
+        // Track crafted count per (username, planet) on colony-codex so first-2-pieces discount works even if player bought Cores on market
+        const codexDoc = await db.collection('colony-codex').findOne({ username });
+        const craftedCount = Number(codexDoc?.crafted_counts?.[planet.slug] || 0);
+
+        const oracle = await getColonyOracle(db);
+        const cost = calcCraftCost(planet, craftedCount, oracle);
+        const minAccepted = Math.floor(cost.scrap * COLONY_COSTS.slippageTolerance);
+        const paid = parseFloat(paidAmount);
+        if (!Number.isFinite(paid) || paid < minAccepted) {
+            console.warn(`[Colonies] craftGear rejected: ${username} paid ${paid} < min ${minAccepted} (expected ${cost.scrap})`);
+            return null;
+        }
+
+        // Debit own-planet Cores first, then lower-planet Cores (rolling back own if lower fails)
+        const debitedOwn = await debitAvailableCores(db, username, cost.ownCoreType, cost.ownCores);
+        if (!debitedOwn) {
+            console.warn(`[Colonies] craftGear rejected: ${username} lacks ${cost.ownCores} unlisted ${cost.ownCoreType}`);
+            return null;
+        }
+        if (cost.lowerCores > 0 && cost.lowerCoreType) {
+            const debitedLower = await debitAvailableCores(db, username, cost.lowerCoreType, cost.lowerCores);
+            if (!debitedLower) {
+                await creditCore(db, username, cost.ownCoreType, cost.ownCores);
+                console.warn(`[Colonies] craftGear rejected: ${username} lacks ${cost.lowerCores} unlisted ${cost.lowerCoreType}`);
+                return null;
+            }
+        }
+
+        const seed = `colony-craft:${txId || now}:${username}:${planet.slug}:${normSlot}:${craftedCount}`;
+        const rng = seedrandom(seed);
+        const rarityRoll = Math.floor(rng() * 100000);
+        const rarity = rollItemRarity('common', rarityRoll);
+        const { attributes } = rollColonyGearAttributes(normSlot, rarity, planet.forcedStat, rng);
+
+        const itemNumber = await allocateItemNumber(db);
+        const serial = await allocateSerial(db, template.id);
+
+        const coresInvested = { [cost.ownCoreType]: cost.ownCores };
+        if (cost.lowerCores > 0 && cost.lowerCoreType) {
+            coresInvested[cost.lowerCoreType] = cost.lowerCores;
+        }
+
+        const itemDoc = {
+            name: template.name,
+            id: template.id,
+            edition: 'Colony',
+            print: serial,
+            max_supply: 0,
+            description: template.description,
+            image: `https://api.terracoregame.com/images/${template.id}.png`,
+            owner: username,
+            type: normSlot,
+            rarity,
+            level: 1,
+            equiped: false,
+            burnt: false,
+            salvaged: false,
+            item_number: itemNumber,
+            attributes,
+            colony_set: planet.setKey,
+            colony_planet: planet.slug,
+            cores_invested: coresInvested,
+            market: {
+                listed: false,
+                price: 0,
+                seller: null,
+                created: 0,
+                expires: 0,
+                sold: 0,
+            },
+            created_at: now,
+        };
+
+        await db.collection('items').insertOne(itemDoc);
+        await db.collection('colony-codex').updateOne(
+            { username },
+            {
+                $setOnInsert: { username, titles: [], claimed_sets: [], claimed_master: false, created_at: now },
+                $addToSet: { gear_ids: template.id },
+                $inc: { [`crafted_counts.${planet.slug}`]: 1 },
+                $set: { updated_at: now },
+            },
+            { upsert: true }
+        );
+        await db.collection('players').updateOne(
+            { username },
+            { $set: { last_upgrade_time: now }, $inc: { version: 1 } }
+        );
+        await recordWeeklyBurn(db, paid, now);
+        await recordDailyStat(db, { colony_gear_crafted: 1, scrap_burned_colonies: paid });
+        await db.collection('colony-logs').insertOne({
+            username,
+            planet: planet.slug,
+            action: 'craft',
+            item_number: itemNumber,
+            template_id: template.id,
+            item_name: template.name,
+            slot: normSlot,
+            rarity,
+            serial,
+            discounted: cost.discounted,
+            cores_spent: coresInvested,
+            scrap_burned: paid,
+            oracle,
+            tx_id: txId || null,
+            time: now,
+        });
+
+        console.log(`[Colonies] ${username} crafted ${rarity} ${template.name} #${itemNumber} (serial #${serial})`);
+        return itemDoc;
+    } catch (err) {
+        logError('HE_COLONY_CRAFT_FAIL', err, { fn: 'craftColonyGear', username, planetSlug, slot, service: 'HE' });
+        return null;
+    }
+}
+
+/**
+ * Stage 2 — Upgrade Colony Gear rarity (common→uncommon→rare→epic→legendary).
+ * Memo: terracore_colony_rarity-<item_number>
+ */
+async function upgradeColonyGearRarity(username, rawItemNumber, paidAmount, txId, { db: dbOverride, now = Date.now() } = {}) {
+    const db = dbOverride || ctx.db;
+    try {
+        if (!(await isColonyBetaAllowed(db, username))) {
+            console.warn(`[Colonies] upgradeRarity rejected: ${username} not in colony beta`);
+            return null;
+        }
+        const itemNumber = parseInt(rawItemNumber, 10);
+        if (!Number.isInteger(itemNumber) || itemNumber <= 0) return null;
+
+        const itemsCol = db.collection('items');
+        const item = await itemsCol.findOne({ item_number: itemNumber, owner: username });
+        if (!item || item.salvaged || item.is_artifact || !item.colony_set || item.market?.listed) {
+            console.warn(`[Colonies] upgradeRarity rejected: invalid/unavailable item #${itemNumber} for ${username}`);
+            return null;
+        }
+
+        const planet = getPlanet(item.colony_planet) || getPlanetBySetKey(item.colony_set);
+        if (!planet) return null;
+
+        const oracle = await getColonyOracle(db);
+        const cost = calcRarityUpgradeCost(planet, item.rarity, oracle);
+        if (!cost) {
+            console.warn(`[Colonies] upgradeRarity rejected: item #${itemNumber} already ${item.rarity}`);
+            return null;
+        }
+
+        const minAccepted = Math.floor(cost.scrap * COLONY_COSTS.slippageTolerance);
+        const paid = parseFloat(paidAmount);
+        if (!Number.isFinite(paid) || paid < minAccepted) {
+            console.warn(`[Colonies] upgradeRarity rejected: ${username} paid ${paid} < min ${minAccepted} (expected ${cost.scrap})`);
+            return null;
+        }
+
+        const debitedOwn = await debitAvailableCores(db, username, cost.ownCoreType, cost.ownCores);
+        if (!debitedOwn) {
+            console.warn(`[Colonies] upgradeRarity rejected: ${username} lacks ${cost.ownCores} unlisted ${cost.ownCoreType}`);
+            return null;
+        }
+        if (cost.lowerCores > 0 && cost.lowerCoreType) {
+            const debitedLower = await debitAvailableCores(db, username, cost.lowerCoreType, cost.lowerCores);
+            if (!debitedLower) {
+                await creditCore(db, username, cost.ownCoreType, cost.ownCores);
+                console.warn(`[Colonies] upgradeRarity rejected: ${username} lacks ${cost.lowerCores} unlisted ${cost.lowerCoreType}`);
+                return null;
+            }
+        }
+
+        const rng = seedrandom(`colony-rarity:${txId || now}:${username}:${itemNumber}:${cost.toRarity}`);
+        const newAttributes = upgradeColonyGearAttributes(item.attributes, item.rarity, cost.toRarity, item.level || 1, rng);
+
+        const nextInvested = { ...(item.cores_invested || {}) };
+        nextInvested[cost.ownCoreType] = Number(nextInvested[cost.ownCoreType] || 0) + cost.ownCores;
+        if (cost.lowerCores > 0 && cost.lowerCoreType) {
+            nextInvested[cost.lowerCoreType] = Number(nextInvested[cost.lowerCoreType] || 0) + cost.lowerCores;
+        }
+
+        const res = await itemsCol.updateOne(
+            { item_number: itemNumber, owner: username, rarity: item.rarity },
+            {
+                $set: {
+                    rarity: cost.toRarity,
+                    attributes: newAttributes,
+                    cores_invested: nextInvested,
+                    updated_at: now,
+                },
+            }
+        );
+        if (res.modifiedCount === 0) return null;
+
+        // If currently equipped, sync updated rarity + attributes onto player.items[slot]
+        if (item.equiped && GEAR_SLOTS.includes(item.type)) {
+            await db.collection('players').updateOne(
+                { username, [`items.${item.type}.item_number`]: itemNumber },
+                {
+                    $set: {
+                        [`items.${item.type}.rarity`]: cost.toRarity,
+                        [`items.${item.type}.attributes`]: newAttributes,
+                        [`items.${item.type}.colony_set`]: item.colony_set,
+                        last_upgrade_time: now,
+                    },
+                    $inc: { version: 1 },
+                }
+            );
+        } else {
+            await db.collection('players').updateOne(
+                { username },
+                { $set: { last_upgrade_time: now }, $inc: { version: 1 } }
+            );
+        }
+
+        await recordWeeklyBurn(db, paid, now);
+        await recordDailyStat(db, { colony_gear_upgraded: 1, scrap_burned_colonies: paid });
+        await db.collection('colony-logs').insertOne({
+            username,
+            planet: planet.slug,
+            action: 'rarity_upgrade',
+            item_number: itemNumber,
+            item_name: item.name,
+            from_rarity: cost.fromRarity,
+            to_rarity: cost.toRarity,
+            cores_spent: {
+                [cost.ownCoreType]: cost.ownCores,
+                ...(cost.lowerCores > 0 && cost.lowerCoreType ? { [cost.lowerCoreType]: cost.lowerCores } : {}),
+            },
+            scrap_burned: paid,
+            oracle,
+            tx_id: txId || null,
+            time: now,
+        });
+
+        console.log(`[Colonies] ${username} upgraded ${item.name} #${itemNumber}: ${cost.fromRarity} -> ${cost.toRarity}`);
+        return { item_number: itemNumber, from_rarity: cost.fromRarity, to_rarity: cost.toRarity, attributes: newAttributes };
+    } catch (err) {
+        logError('HE_COLONY_RARITY_FAIL', err, { fn: 'upgradeColonyGearRarity', username, rawItemNumber, service: 'HE' });
+        return null;
+    }
+}
+
+/**
+ * Stage 2 — Brew an existing tradable potion from planet shards + small SCRAP fee.
+ * Oceana Protection potion is hard-capped at 150 base shards (discounted by Apothecary) + 1 brew/week.
+ * Memo: terracore_colony_brew-<planet>
+ */
+async function brewColonyPotion(username, planetSlug, paidAmount, txId, { db: dbOverride, now = Date.now() } = {}) {
+    const db = dbOverride || ctx.db;
+    try {
+        if (!(await isColonyBetaAllowed(db, username))) {
+            console.warn(`[Colonies] brewPotion rejected: ${username} not in colony beta`);
+            return null;
+        }
+        const planet = getPlanet(planetSlug);
+        if (!planet || !planet.potion) return null;
+
+        const landmarks = await getPlayerLandmarks(db, username);
+        const oracle = await getColonyOracle(db);
+        const cost = calcPotionBrewCost(planet, landmarks.levels.apothecary, oracle);
+
+        const minAccepted = Math.floor(cost.scrap * COLONY_COSTS.slippageTolerance);
+        const paid = parseFloat(paidAmount);
+        if (!Number.isFinite(paid) || paid < minAccepted) {
+            console.warn(`[Colonies] brewPotion rejected: ${username} paid ${paid} < min ${minAccepted} (expected ${cost.scrap})`);
+            return null;
+        }
+
+        const { weekId } = getWeekBounds(now);
+        const capId = `${weekId}:${username}:${planet.slug}`;
+        if (cost.weeklyCap) {
+            const capDoc = await db.collection('colony-potion-caps').findOne({ _id: capId });
+            if (capDoc && Number(capDoc.count || 0) >= cost.weeklyCap) {
+                console.warn(`[Colonies] brewPotion rejected: ${username} hit weekly cap (${cost.weeklyCap}) for ${planet.potion.type}`);
+                return null;
+            }
+        }
+
+        // Atomically debit shards from that planet's colony
+        const res = await db.collection('colonies').updateOne(
+            { username, planet: planet.slug, shards: { $gte: cost.shards } },
+            {
+                $inc: {
+                    shards: -cost.shards,
+                    'stats.total_scrap_burned': paid,
+                },
+                $set: { updated_at: now },
+            }
+        );
+        if (res.modifiedCount === 0) {
+            console.warn(`[Colonies] brewPotion rejected: ${username} lacks ${cost.shards} shards on ${planet.slug}`);
+            return null;
+        }
+
+        if (cost.weeklyCap) {
+            await db.collection('colony-potion-caps').updateOne(
+                { _id: capId },
+                {
+                    $setOnInsert: { week_id: weekId, username, planet: planet.slug, created_at: now },
+                    $inc: { count: 1 },
+                    $set: { updated_at: now },
+                },
+                { upsert: true }
+            );
+        }
+
+        // Credit tradable potion into existing `consumables` collection
+        await db.collection('consumables').updateOne(
+            { username, type: cost.potionType },
+            {
+                $setOnInsert: {
+                    version: 1,
+                    market: { listed: false, amount: 0, price: 0, seller: null, created: 0, expires: 0, sold: 0 },
+                },
+                $inc: { amount: 1 },
+            },
+            { upsert: true }
+        );
+
+        await db.collection('players').updateOne(
+            { username },
+            { $set: { last_upgrade_time: now }, $inc: { version: 1 } }
+        );
+        await recordWeeklyBurn(db, paid, now);
+        await recordDailyStat(db, { colony_potions_brewed: 1, scrap_burned_colonies: paid });
+        await db.collection('colony-logs').insertOne({
+            username,
+            planet: planet.slug,
+            action: 'brew_potion',
+            potion_type: cost.potionType,
+            potion_name: cost.potionName,
+            shards_spent: cost.shards,
+            scrap_burned: paid,
+            oracle,
+            tx_id: txId || null,
+            time: now,
+        });
+
+        console.log(`[Colonies] ${username} brewed ${cost.potionName} (${cost.shards} shards + ${paid} SCRAP)`);
+        return { potion_type: cost.potionType, potion_name: cost.potionName, shards_spent: cost.shards };
+    } catch (err) {
+        logError('HE_COLONY_BREW_FAIL', err, { fn: 'brewColonyPotion', username, planetSlug, service: 'HE' });
+        return null;
+    }
+}
+
 module.exports = {
+    allocateItemNumber,
+    allocateSerial,
+    rollColonyGearAttributes,
+    upgradeColonyGearAttributes,
     recordWeeklyBurn,
     creditCore,
+    debitAvailableCores,
     foundColony,
     startColonyShift,
     attachReactorBoost,
     upgradeColonyBuilding,
     fuseColonyCore,
+    craftColonyGear,
+    upgradeColonyGearRarity,
+    brewColonyPotion,
 };

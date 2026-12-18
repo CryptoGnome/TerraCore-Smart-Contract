@@ -20,8 +20,13 @@ const {
     attachReactorBoost,
     upgradeColonyBuilding,
     fuseColonyCore,
+    craftColonyGear,
+    upgradeColonyGearRarity,
+    brewColonyPotion,
+    creditCore,
 } = require('../services/hive-engine/lib/colonies');
-const { collectColonyShifts, rollShiftRewards } = require('../services/smart-contract/lib/colonies');
+const { collectColonyShifts, rollShiftRewards, mintPlanetArtifact, claimColonyCodexReward } = require('../services/smart-contract/lib/colonies');
+const { getPlayerSetBonuses, getPlayerLandmarks } = require('../shared/colony-bonuses');
 const { settleColonyWeek, updateQuestOracle } = require('../services/lb-rewards/cycle');
 
 // ─── Minimal In-Memory MongoDB Mock ───────────────────────────────────────────
@@ -44,7 +49,14 @@ function matchesQuery(doc, query = {}) {
     for (const [key, cond] of Object.entries(query)) {
         const val = getNested(doc, key);
         if (cond && typeof cond === 'object' && !Array.isArray(cond)) {
-            if ('$ne' in cond && val === cond.$ne) return false;
+            if ('$ne' in cond) {
+                if (Array.isArray(val)) {
+                    if (val.includes(cond.$ne)) return false;
+                } else if (val === cond.$ne) {
+                    return false;
+                }
+            }
+            if ('$in' in cond && !cond.$in.includes(val)) return false;
             if ('$lte' in cond && !(val <= cond.$lte)) return false;
             if ('$lt' in cond && !(val < cond.$lt)) return false;
             if ('$gte' in cond && !(val >= cond.$gte)) return false;
@@ -71,6 +83,14 @@ function applyUpdate(doc, update, isInsert) {
         for (const [k, v] of Object.entries(update.$inc)) {
             const cur = Number(getNested(doc, k) || 0);
             setNested(doc, k, cur + v);
+        }
+    }
+    if (update.$addToSet) {
+        for (const [k, v] of Object.entries(update.$addToSet)) {
+            const cur = getNested(doc, k);
+            const arr = Array.isArray(cur) ? cur : [];
+            if (!arr.includes(v)) arr.push(v);
+            setNested(doc, k, arr);
         }
     }
 }
@@ -131,12 +151,23 @@ function createMockDb() {
                 }
                 return { matchedCount: 0, modifiedCount: 0 };
             },
-            async findOneAndUpdate(q, update) {
-                const idx = rows.findIndex(r => matchesQuery(r, q));
-                if (idx < 0) return { value: null };
+            async findOneAndUpdate(q, update, opts = {}) {
+                let idx = rows.findIndex(r => matchesQuery(r, q));
+                if (idx < 0) {
+                    if (!opts.upsert) return { value: null };
+                    const base = {};
+                    for (const [k, v] of Object.entries(q)) {
+                        if (!(v && typeof v === 'object')) setNested(base, k, v);
+                    }
+                    if (base._id === undefined) base._id = `id_${seq++}`;
+                    applyUpdate(base, update, true);
+                    rows.push(base);
+                    return { value: JSON.parse(JSON.stringify(base)) };
+                }
                 const before = JSON.parse(JSON.stringify(rows[idx]));
                 applyUpdate(rows[idx], update, false);
-                return { value: before };
+                const after = JSON.parse(JSON.stringify(rows[idx]));
+                return { value: (opts.returnDocument === 'after' || opts.returnOriginal === false) ? after : before };
             },
             _rows: rows,
         };
@@ -366,7 +397,69 @@ async function run() {
     });
     assert.strictEqual(step2.appliedMultiplier, 11.25, 'Should keep converging to 11.25 on next cycle');
 
-    console.log('ALL COLONIES STAGE 1 SMART CONTRACT TESTS PASSED!');
+    // 11. Stage 2 & 3: Landmarks, Gear Crafting (first-2 discount + lower-planet Core), Rarity Upgrade, Potions, Artifacts, Codex
+    // Landmark 0->1 on Terracore (Vault)
+    const upVault = await upgradeColonyBuilding('crypt0gnome', 'terracore', 'landmark', 300, 'tx_vault1', { db, now: t22 });
+    assert(upVault && upVault.building === 'landmark' && upVault.level === 1);
+    const lm = await getPlayerLandmarks(db, 'crypt0gnome');
+    assert.strictEqual(lm.levels.vault, 1);
+    assert.strictEqual(lm.vaultProtectionPct, 0.04);
+
+    // Craft 1st & 2nd Oceana pieces (discounted: 2 tide_core + 1 dune_core + 200*1.5*5 = 1500 SCRAP)
+    await creditCore(db, 'crypt0gnome', 'tide_core', 10);
+    await creditCore(db, 'crypt0gnome', 'dune_core', 10);
+    const ocPiece1 = await craftColonyGear('crypt0gnome', 'oceana', 'weapon', 1500, 'tx_craft_oc1', { db, now: t22 });
+    assert(ocPiece1 && ocPiece1.colony_set === 'leviathan' && ocPiece1.id === 5005 && ocPiece1.print === 1);
+    assert(ocPiece1.attributes.defense > 0, 'Leviathan piece must guarantee forced defense stat');
+    const ocPiece2 = await craftColonyGear('crypt0gnome', 'oceana', 'armor', 1500, 'tx_craft_oc2', { db, now: t22 });
+    assert(ocPiece2 && ocPiece2.colony_set === 'leviathan' && ocPiece2.id === 5006);
+    // 3rd piece costs 6 tide_core + 2 dune_core + 600*1.5*5 = 4500 SCRAP
+    const ocPiece3Under = await craftColonyGear('crypt0gnome', 'oceana', 'ship', 1500, 'tx_craft_oc3_low', { db, now: t22 });
+    assert.strictEqual(ocPiece3Under, null, '3rd piece must not get first-2 discount');
+    const ocPiece3 = await craftColonyGear('crypt0gnome', 'oceana', 'ship', 4500, 'tx_craft_oc3', { db, now: t22 });
+    assert(ocPiece3 && ocPiece3.id === 5007);
+
+    // Set bonus check (2/3/5 Leviathan equipped)
+    const setBon = await getPlayerSetBonuses(db, {
+        username: 'crypt0gnome',
+        items: {
+            weapon: { item_equipped: true, item_number: ocPiece1.item_number, item_id: 5005, colony_set: 'leviathan' },
+            armor:  { item_equipped: true, item_number: ocPiece2.item_number, item_id: 5006, colony_set: 'leviathan' },
+            ship:   { item_equipped: true, item_number: ocPiece3.item_number, item_id: 5007, colony_set: 'leviathan' },
+        },
+    });
+    assert.strictEqual(setBon.leviathanStealReduction, 0.30, '3pc Leviathan gives 30% steal reduction');
+
+    // Rarity upgrade common -> uncommon on Terracore piece (5 dune_core + 500*5 = 2500 SCRAP)
+    const tcPiece1 = await craftColonyGear('crypt0gnome', 'terracore', 'weapon', 1000, 'tx_craft_tc1', { db, now: t22 });
+    await db.collection('items').updateOne({ item_number: tcPiece1.item_number }, { $set: { rarity: 'common' } });
+    await creditCore(db, 'crypt0gnome', 'dune_core', 5);
+    const upRar = await upgradeColonyGearRarity('crypt0gnome', tcPiece1.item_number, 2500, 'tx_rar_tc1', { db, now: t22 });
+    assert(upRar && upRar.to_rarity === 'uncommon');
+    const upgradedItem = await db.collection('items').findOne({ item_number: tcPiece1.item_number });
+    assert.strictEqual(upgradedItem.cores_invested.dune_core, 7);
+
+    // Brew Potion: Oceana Protection (150 shards + 25*1.5*5 = 188 SCRAP, hard cap 1/week)
+    await db.collection('colonies').updateOne({ username: 'crypt0gnome', planet: 'oceana' }, { $set: { shards: 400 } });
+    const brew1 = await brewColonyPotion('crypt0gnome', 'oceana', 188, 'tx_brew1', { db, now: t22 });
+    assert(brew1 && brew1.potion_type === 'protection_consumable' && brew1.shards_spent === 150);
+    const brew2 = await brewColonyPotion('crypt0gnome', 'oceana', 188, 'tx_brew2', { db, now: t22 });
+    assert.strictEqual(brew2, null, 'Protection potion must be hard-capped at 1 brew/week');
+
+    // Artifact mint + Codex claim
+    const art = await mintPlanetArtifact(db, 'crypt0gnome', tc, t22);
+    assert(art && art.id === 6000 && art.is_artifact === true && art.print === 1);
+    // Complete Terracore set in codex & claim title + 3 Dune Cores
+    await db.collection('colony-codex').updateOne(
+        { username: 'crypt0gnome' },
+        { $set: { gear_ids: [5000, 5001, 5002, 5003, 5004] } }
+    );
+    const claimedCodex = await claimColonyCodexReward('crypt0gnome', 'terracore', 1001, 'tx_codex_tc', { db, now: t22 });
+    assert(claimedCodex && claimedCodex.title === 'Sandworm Warden' && claimedCodex.cores === 3);
+    const claimedAgain = await claimColonyCodexReward('crypt0gnome', 'terracore', 1002, 'tx_codex_tc2', { db, now: t22 });
+    assert.strictEqual(claimedAgain, null, 'Cannot claim same Codex set twice');
+
+    console.log('ALL COLONIES STAGE 1+2+3 SMART CONTRACT TESTS PASSED!');
 }
 
 run().catch(err => {

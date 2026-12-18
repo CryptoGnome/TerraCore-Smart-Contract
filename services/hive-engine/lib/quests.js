@@ -1,6 +1,7 @@
 const { MongoTopologyClosedError } = require('mongodb');
 const ctx = require('../context');
 const { logError } = require('../../../shared/error-logger');
+const { getPlayerLandmarks, getPlayerSetBonuses } = require('../../../shared/colony-bonuses');
 const { questStartWebhook } = require('./webhooks');
 
 const TIER_LEVEL_REQ  = { 1: 1,   2: 10,  3: 25,  4: 50,  5: 100 };
@@ -166,8 +167,14 @@ async function startQuest(username, questType, tier, paidAmount) {
         const secondaryStatValue = mapping.secondary ? (baseStats[mapping.secondary] || 0) : null;
 
         const now = Date.now();
-        const durationHours = TIER_DURATION[tier];
-        const completesAt = now + durationHours * 3600000;
+        const [landmarks, setBonuses] = await Promise.all([
+            getPlayerLandmarks(db, username),
+            getPlayerSetBonuses(db, player),
+        ]);
+        const baseDurationHours = TIER_DURATION[tier];
+        const signalDiscount = landmarks.signalTowerQuestTimeDiscountPct || 0;
+        const durationHours = Number((baseDurationHours * (1 - signalDiscount)).toFixed(4));
+        const completesAt = now + Math.round(durationHours * 3600000);
         const expiresAt = completesAt + 30 * 24 * 3600000;
 
         const activeQuest = {
@@ -184,6 +191,8 @@ async function startQuest(username, questType, tier, paidAmount) {
             equipped_item_rarity: equippedItemRarity,
             equipped_item_level: equippedItemLevel,
             item_attribute_value: itemAttributeValue,
+            overlord_extra_draw_chance: setBonuses.overlordExtraDrawChance || 0,
+            duration_hours: durationHours,
             effective_primary_stat: effectivePrimary,
             secondary_stat_value: secondaryStatValue,
             base_rolls: TIER_BASE_ROLLS[tier],

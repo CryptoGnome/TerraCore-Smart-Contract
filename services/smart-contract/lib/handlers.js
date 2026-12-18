@@ -74,6 +74,22 @@ async function handleOperation(operation, blockId, trxId) {
         console.log(`[SC] colony-collect: ${user} planet=${planet}`);
         await sendTransaction(user, 'colony_collect', planet, blockId, trxId);
     }
+
+    if (operation[0] === 'custom_json' && operation[1].id === 'terracore_colony_codex_claim') {
+        const user = extractUser(operation[1]);
+        if (!user) return;
+        let data = {};
+        try {
+            data = JSON.parse(operation[1].json || '{}');
+        } catch {
+            console.warn(`[SC] colony-codex-claim: invalid JSON from ${user}`);
+            return;
+        }
+        const scope = (typeof data.scope === 'string' && data.scope.trim()) ? data.scope.trim().toLowerCase() : '';
+        if (!scope) return;
+        console.log(`[SC] colony-codex-claim: ${user} scope=${scope}`);
+        await sendTransaction(user, 'colony_codex_claim', scope, blockId, trxId);
+    }
 }
 
 module.exports = { handleOperation };

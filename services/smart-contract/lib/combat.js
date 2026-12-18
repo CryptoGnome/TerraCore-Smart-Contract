@@ -5,11 +5,28 @@ const { webhook } = require('./webhooks');
 const { createSeed, rollDice, adjustedRoll } = require('../../../shared/rng');
 const { logError } = require('../../../shared/error-logger');
 const { computeCurrentScrap } = require('../../../shared/mining');
+const { BASE_ATTACK_REGEN_MS, getPlayerSetBonuses, getPlayerLandmarks } = require('../../../shared/colony-bonuses');
 
-function checkDodge(_target, seed) {
+function checkDodge(_target, seed, extraDodgePts = 0) {
     const rng  = seedrandom(seed + '-dodge');
     const roll = Math.floor(rng() * 100) + 1;
-    return roll <= _target.stats.dodge;
+    const effectiveDodge = Math.min(95, Number(_target.stats?.dodge || 0) + Number(extraDodgePts || 0));
+    return roll <= effectiveDodge;
+}
+
+function computeStealAmount(targetCurrentScrap, roll, userCurrentScrap, staked, {
+    vaultProtectionPct = 0,
+    leviathanStealReduction = 0,
+    voidTitanStealBonus = 0,
+} = {}) {
+    const stealableStash = targetCurrentScrap * (1 - Math.max(0, Math.min(0.40, vaultProtectionPct)));
+    const offenseMult = 1 + Math.max(0, voidTitanStealBonus);
+    const defenseMult = 1 - Math.max(0, Math.min(0.50, leviathanStealReduction));
+    let steal = stealableStash * (roll / 100) * offenseMult * defenseMult;
+    if (steal > stealableStash) steal = stealableStash;
+    if (steal > targetCurrentScrap) steal = targetCurrentScrap;
+    if (userCurrentScrap + steal > staked + 1) steal = (staked + 1) - userCurrentScrap;
+    return steal;
 }
 
 function rollAttack(_player, seed) {
@@ -29,17 +46,18 @@ async function scrapStaked(username) {
     }
 }
 
-function computeCurrentAttacks(user) {
+function computeCurrentAttacks(user, regenIntervalMs = BASE_ATTACK_REGEN_MS) {
     const stored       = user.attacks    || 0;
     const maxAtks      = 8;
     const daysSince    = Math.floor((Date.now() - (user.last_upgrade_time || 0)) / (3600000 * 24));
     const weeksDecay   = Math.floor(daysSince / 5);
     const effectiveMax = Math.max(1, maxAtks - weeksDecay);
-    const hoursSince   = Math.floor((Date.now() - (user.lastregen || 0)) / 3600000);
-    const regenAmount  = Math.floor(hoursSince / 4);
+    const intervalMs   = (Number.isFinite(regenIntervalMs) && regenIntervalMs > 0) ? regenIntervalMs : BASE_ATTACK_REGEN_MS;
+    const elapsedMs    = Math.max(0, Date.now() - (user.lastregen || 0));
+    const regenAmount  = Math.floor(elapsedMs / intervalMs);
     const current      = Math.min(stored + regenAmount, effectiveMax);
     const newLastregen = regenAmount > 0
-        ? (user.lastregen || 0) + regenAmount * 4 * 3600000
+        ? (user.lastregen || 0) + regenAmount * intervalMs
         : (user.lastregen || 0);
     return { current, newLastregen };
 }
@@ -59,7 +77,20 @@ async function battle(username, _target, blockId, trxId, hash) {
         if (!user)   { console.log('User ' + username + ' does not exist'); return true; }
         if (!target) { console.log('Target ' + _target + ' does not exist'); return true; }
 
-        let { current: currentAttacks, newLastregen } = computeCurrentAttacks(user);
+        const [userLandmarks, targetLandmarks, userSetBonuses, targetSetBonuses] = await Promise.all([
+            getPlayerLandmarks(ctx.db, username),
+            getPlayerLandmarks(ctx.db, _target),
+            getPlayerSetBonuses(ctx.db, user),
+            getPlayerSetBonuses(ctx.db, target),
+        ]);
+        const attackIntervalMs = userLandmarks.attackRegenIntervalMs;
+        const stealModifiers = {
+            vaultProtectionPct: targetLandmarks.vaultProtectionPct,
+            leviathanStealReduction: targetSetBonuses.leviathanStealReduction,
+            voidTitanStealBonus: userSetBonuses.voidTitanStealBonus,
+        };
+
+        let { current: currentAttacks, newLastregen } = computeCurrentAttacks(user, attackIntervalMs);
         let userCurrentScrap   = computeCurrentScrap(user);
         let targetCurrentScrap = computeCurrentScrap(target);
 
@@ -92,9 +123,9 @@ async function battle(username, _target, blockId, trxId, hash) {
             const staked = await scrapStaked(username);
             const seed   = createSeed(blockId, trxId, hash);
             const roll   = rollAttack(user, seed);
-            let scrapToSteal = targetCurrentScrap * (roll / 100);
+            let scrapToSteal = computeStealAmount(targetCurrentScrap, roll, userCurrentScrap, staked, stealModifiers);
 
-            if (checkDodge(target, seed) && user.consumables.focus == 0) {
+            if (checkDodge(target, seed, targetSetBonuses.krakenDodgeBonus) && user.consumables.focus == 0) {
                 await collection.updateOne({ username: username }, { $set: { attacks: currentAttacks - 1, lastregen: newLastregen }, $inc: { version: 1 } });
                 await ctx.db.collection('battle_logs').insertOne({ username: username, attacked: _target, scrap: 0, seed: seed, roll: roll, dodged: true, reason: 'dodge', timestamp: Date.now() });
                 webhook('Attack Dodged', 'User ' + username + ' tried to attack ' + _target + ' but they dodged', '#ff6eaf');
@@ -104,9 +135,6 @@ async function battle(username, _target, blockId, trxId, hash) {
             if (user.consumables.focus > 0) {
                 await collection.updateOne({ username: username }, { $inc: { 'consumables.focus': -1, version: 1 } });
             }
-
-            if (scrapToSteal > targetCurrentScrap) scrapToSteal = targetCurrentScrap;
-            if (userCurrentScrap + scrapToSteal > staked + 1) scrapToSteal = (staked + 1) - userCurrentScrap;
 
             if (isNaN(scrapToSteal)) {
                 logError('SC_BATTLE_SCRAP_NAN', new Error('scrapToSteal is NaN'), { fn: 'battle', username, blockId });
@@ -138,12 +166,10 @@ async function battle(username, _target, blockId, trxId, hash) {
                         currentUser   = fresh.find(e => e.username === username);
                         currentTarget = fresh.find(e => e.username === _target);
                         if (!currentUser || !currentTarget) break;
-                        ({ current: currentAttacks, newLastregen } = computeCurrentAttacks(currentUser));
+                        ({ current: currentAttacks, newLastregen } = computeCurrentAttacks(currentUser, attackIntervalMs));
                         userCurrentScrap   = computeCurrentScrap(currentUser);
                         targetCurrentScrap = computeCurrentScrap(currentTarget);
-                        currentSteal = targetCurrentScrap * (roll / 100);
-                        if (currentSteal > targetCurrentScrap) currentSteal = targetCurrentScrap;
-                        if (userCurrentScrap + currentSteal > staked + 1) currentSteal = (staked + 1) - userCurrentScrap;
+                        currentSteal = computeStealAmount(targetCurrentScrap, roll, userCurrentScrap, staked, stealModifiers);
                         currentSteal = parseFloat(currentSteal.toFixed(3));
                         if (currentSteal <= 0) break;
                     }

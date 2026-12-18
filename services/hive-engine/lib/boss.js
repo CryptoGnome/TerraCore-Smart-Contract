@@ -2,6 +2,7 @@ const { MongoTopologyClosedError } = require('mongodb');
 var seedrandom = require('seedrandom');
 const ctx = require('../context');
 const { crateDropWebhook, consumableDropWebhook, relicDropWebhook, marketWebhook } = require('./webhooks');
+const { getPlayerSetBonuses, getPlayerLandmarks } = require('../../../shared/colony-bonuses');
 
 const FALLBACK_CONFIG = {
     Terracore:   { flux: 1, rarityThresholds: [950, 985, 995, 1000],     rarityValues: ['uncommon', 'rare', 'epic', 'legendary'], dropThresholds: [900, 1000], dropValues: ['consumable', 'crate'] },
@@ -194,7 +195,21 @@ async function bossFight(username, _planet, seed) {
         }
 
         const rng  = seedrandom(seed + '-boss');
-        const roll = rng() * 100;
+        let roll = rng() * 100;
+
+        // Phoenix Colony Set bonus: 5% / 10% / 20% chance to re-roll a failed boss luck roll
+        if (roll > luck) {
+            const setBonuses = await getPlayerSetBonuses(ctx.db, reserved.value);
+            const phoenixChance = setBonuses.phoenixBossRerollChance || 0;
+            if (phoenixChance > 0) {
+                const pRng = seedrandom(seed + '-phoenix');
+                if (pRng() < phoenixChance) {
+                    const reroll = pRng() * 100;
+                    console.log(`[Boss] Phoenix re-roll triggered for ${username}: ${roll.toFixed(2)} -> ${reroll.toFixed(2)} (luck=${luck})`);
+                    roll = reroll;
+                }
+            }
+        }
 
         if (roll > luck) {
             console.log('------  BOSS MISSED: Roll: ' + roll + ' | Max: ' + luck + ' ------');
@@ -302,12 +317,19 @@ async function buy_crate(owner, quantity, rarity = 'common') {
     }
 }
 
-async function getExpectedFluxCost(planet) {
+async function getExpectedFluxCost(planet, username = null) {
     if (Date.now() - configLastLoaded > CONFIG_TTL) {
         await refreshPlanetConfig();
     }
     const cfg = planetConfig[planet];
-    return cfg?.flux ?? null;
+    const baseFlux = cfg?.flux ?? null;
+    if (baseFlux === null || !username || !ctx.db) return baseFlux;
+
+    // Oceana Hangar Landmark: -2%/lvl boss FLUX cost (max -20%)
+    const landmarks = await getPlayerLandmarks(ctx.db, username);
+    const discount = landmarks.hangarFluxDiscountPct || 0;
+    if (discount <= 0) return baseFlux;
+    return Number((baseFlux * (1 - discount)).toFixed(4));
 }
 
 module.exports = { mintCrate, issue, bossFight, buy_crate, getExpectedFluxCost };

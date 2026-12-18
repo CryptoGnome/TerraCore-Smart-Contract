@@ -103,6 +103,16 @@ async function collectQuest(username, questId, blockId, trxId) {
             console.log(`[SC] quest-collect: ${username} affinity +${bonusDraws} draws (attr=${quest.item_attribute_value?.toFixed(3)} raw=${rawAff.toFixed(2)})`);
         }
 
+        // Overlord Colony Set bonus (snapshotted at quest start): 5% / 10% / 20% extra relic draw
+        const overlordChance = Number(quest.overlord_extra_draw_chance || 0);
+        if (overlordChance > 0) {
+            const ovRng = seedrandom(createSeed(blockId, trxId, username + '_overlord'));
+            if (ovRng() < overlordChance) {
+                drawCount += 1;
+                console.log(`[SC] quest-collect: ${username} Overlord set +1 extra relic draw (chance=${(overlordChance * 100).toFixed(0)}%)`);
+            }
+        }
+
         // ── Loot draws ───────────────────────────────────────
         const lootTable = getLootTable(quest.quest_type, tier);
         const relics    = { common: 0, uncommon: 0, rare: 0, epic: 0, legendary: 0 };
