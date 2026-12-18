@@ -10,6 +10,13 @@ const { isValidCoreType, isColonyBetaAllowed } = require('../../../shared/coloni
 // listings here so a bot or hand-crafted custom_json can't recreate un-buyable dust.
 const MIN_LISTING_HIVE = 0.05;
 
+// Single-unit NFT collections that can be listed, cancelled and bought by item_number. Crates were
+// dropped from this path by fe92a1f (2026-04-23), which silently ignored every crate listing since.
+// Crate docs carry owner / item_number / equiped:false / market like items, and open_crate only
+// opens crates with market.listed false, so a listed crate can't be opened out from under a buyer.
+// Transfers stay items-only: the site never sends a crate transfer.
+const MARKET_ITEM_COLLECTIONS = ['items', 'crates'];
+
 async function marketplaceLog(_action, _id, _item_number, _buyer, _seller, _price, marketplace, rarity, qty) {
     try {
         let collection = ctx.db.collection('marketplace-logs');
@@ -150,8 +157,7 @@ async function listItem(_item, seller) {
                 return;
             }
         } else {
-            const VALID_ITEM_COLLECTIONS = ['items'];
-            if (!VALID_ITEM_COLLECTIONS.includes(_item.type)) {
+            if (!MARKET_ITEM_COLLECTIONS.includes(_item.type)) {
                 console.warn(`[NFT] listItem rejected: invalid type '${_item.type}' from ${seller}`);
                 return;
             }
@@ -248,8 +254,7 @@ async function cancelItem(_item, seller) {
             }
         }
 
-        const VALID_ITEM_COLLECTIONS = ['items'];
-        if (!VALID_ITEM_COLLECTIONS.includes(_item.type)) {
+        if (!MARKET_ITEM_COLLECTIONS.includes(_item.type)) {
             console.warn(`[NFT] cancelItem rejected: invalid type '${_item.type}' from ${seller}`);
             return;
         }
@@ -385,8 +390,7 @@ async function purchaseItem(memo, price, buyer) {
                 refundReason = 'Transaction failed';
             }
         } else {
-            const VALID_ITEM_COLLECTIONS = ['items'];
-            if (!VALID_ITEM_COLLECTIONS.includes(memo.type)) {
+            if (!MARKET_ITEM_COLLECTIONS.includes(memo.type)) {
                 console.warn(`[NFT] purchaseItem rejected: invalid type '${memo.type}' for buyer ${buyer}`);
                 await refundBuyer('Invalid item type');
                 return;
