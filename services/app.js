@@ -106,8 +106,12 @@ async function startL1Stream() {
                     const trxId = transaction.transaction_id;
                     for (const operation of transaction.operations) {
                         opHash++;
-                        await scHandleOp(operation, blockId, trxId);
-                        await nftHandleOp(operation, blockId, trxId, opHash);
+                        // One bad operation must never stall the chain: a throw here used to abort the
+                        // block, which was then re-fetched and re-thrown forever.
+                        try { await scHandleOp(operation, blockId, trxId); }
+                        catch (err) { logError('SC_HANDLER_OP_FAIL', err, { fn: 'scHandleOp', service: 'SC', extra: { blockNum, trxId } }); }
+                        try { await nftHandleOp(operation, blockId, trxId, opHash); }
+                        catch (err) { logError('NFT_HANDLER_OP_FAIL', err, { fn: 'nftHandleOp', service: 'NFT', extra: { blockNum, trxId } }); }
                     }
                 }
                 lastProcessedBlock = blockNum;
@@ -216,6 +220,7 @@ async function main() {
     heCtx.db          = db;
     heCtx.client      = client;
     heCtx.wif         = process.env.ACTIVE_KEY;
+    heCtx.hive        = hive;
     heCtx.hook        = new Webhook(process.env.HE_DISCORD_WEBHOOK);
     heCtx.market_hook = new Webhook(process.env.HE_MARKET_WEBHOOK);
     heCtx.boss_hook   = new Webhook(process.env.HE_BOSS_WEBHOOK);

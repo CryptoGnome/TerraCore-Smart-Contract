@@ -489,7 +489,7 @@ async function sweepOrderBook({
         throw new Error(`Timed out waiting for HiveDEX order.claimed events for tx ${claimTxId}`);
     }
 
-    const sellerByOrderId = new Map(plan.legs.map((l) => [l.orderId, l.seller]));
+    const legByOrderId = new Map(plan.legs.map((l) => [l.orderId, l]));
     const fillOps = [];
     const fills = [];
     let actualFillRaw = 0n;
@@ -499,8 +499,16 @@ async function sweepOrderBook({
         const orderId = Number(d.order_id);
         const claimId = Number(d.claim_id);
         const expectedHiveRaw = BigInt(d.expected_hive || '0');
-        const seller = sellerByOrderId.get(orderId);
-        if (!seller || !Number.isInteger(claimId) || claimId <= 0 || expectedHiveRaw <= 0n) continue;
+        const leg = legByOrderId.get(orderId);
+        if (!leg || !Number.isInteger(claimId) || claimId <= 0 || expectedHiveRaw <= 0n) continue;
+        // The amount comes from the indexer's event. Pay at most the leg that was planned from the
+        // budget, and each planned leg once, so a wrong or forged event can't drain the account.
+        if (expectedHiveRaw > leg.hiveRaw) {
+            console.warn(`[HiveDEX] claim ${claimId} expects ${expectedHiveRaw} raw HIVE, planned ${leg.hiveRaw} for order ${orderId} — not filling`);
+            continue;
+        }
+        legByOrderId.delete(orderId);
+        const seller = leg.seller;
 
         fillOps.push([
             'transfer',

@@ -352,9 +352,9 @@ const CODEX_MASTER_AVATAR = {
     description: 'Numbered Epic Avatar awarded for completing all 6 planetary Colony Gear sets in the Codex.',
 };
 
-const PLANET_BY_SLUG = Object.fromEntries(COLONY_PLANETS.map(p => [p.slug, p]));
-const PLANET_BY_CORE = Object.fromEntries(COLONY_PLANETS.map(p => [p.coreType, p]));
-const PLANET_BY_SET  = Object.fromEntries(COLONY_PLANETS.map(p => [p.setKey, p]));
+const PLANET_BY_SLUG = Object.assign(Object.create(null), Object.fromEntries(COLONY_PLANETS.map(p => [p.slug, p])));
+const PLANET_BY_CORE = Object.assign(Object.create(null), Object.fromEntries(COLONY_PLANETS.map(p => [p.coreType, p])));
+const PLANET_BY_SET  = Object.assign(Object.create(null), Object.fromEntries(COLONY_PLANETS.map(p => [p.setKey, p])));
 const GEAR_BY_PLANET_SLOT = Object.fromEntries(COLONY_GEAR_TEMPLATES.map(g => [`${g.planet}:${g.slot}`, g]));
 const GEAR_BY_ID = Object.fromEntries(COLONY_GEAR_TEMPLATES.map(g => [g.id, g]));
 const CORE_TYPES = COLONY_PLANETS.map(p => p.coreType);
@@ -401,7 +401,7 @@ function calcFuseCost(planet, qty, oracle) {
 }
 
 function calcUpgradeCost(planet, buildingKey, currentLevel, oracle) {
-    const b = COLONY_BUILDINGS[buildingKey];
+    const b = Object.hasOwn(COLONY_BUILDINGS, buildingKey) ? COLONY_BUILDINGS[buildingKey] : null;
     if (!b || !Number.isInteger(currentLevel) || currentLevel < b.minLevel || currentLevel >= b.maxLevel) return null;
     const n = Math.max(1, currentLevel);
     return calcScrapCost(b.baseCost * n * n, planet.mult, oracle);

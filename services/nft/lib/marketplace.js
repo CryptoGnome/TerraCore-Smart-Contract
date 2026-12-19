@@ -17,6 +17,13 @@ const MIN_LISTING_HIVE = 0.05;
 // Transfers stay items-only: the site never sends a crate transfer.
 const MARKET_ITEM_COLLECTIONS = ['items', 'crates'];
 
+// Listing prices are stored exactly as sent and later compared with / multiplied against the HIVE
+// paid, so only the format the site and bots send is accepted.
+const LISTING_PRICE_RE = /^\d+(\.\d{1,3})? HIVE$/;
+// A transfer amount as the chain formats it. The market pays sellers in HIVE, so HBD is refunded.
+const HIVE_AMOUNT_RE = /^\d+\.\d{3} HIVE$/;
+const HIVE_ACCOUNT_RE = /^[a-z][a-z0-9.-]{2,15}$/;
+
 async function marketplaceLog(_action, _id, _item_number, _buyer, _seller, _price, marketplace, rarity, qty) {
     try {
         let collection = ctx.db.collection('marketplace-logs');
@@ -46,6 +53,19 @@ async function marketplaceLog(_action, _id, _item_number, _buyer, _seller, _pric
 async function listItem(_item, seller) {
     try {
         console.log('Listing item ' + _item.item_number + ' type: ' + _item.type + ' for ' + _item.price + ' by ' + seller);
+
+        if (typeof _item.price !== 'string' || !LISTING_PRICE_RE.test(_item.price)) {
+            console.warn(`[NFT] listItem rejected: invalid price from ${seller}`);
+            return;
+        }
+        if (_item.type.includes('relics') || _item.type.includes('consumable')) {
+            // Stack listings add to market.amount: a string would concatenate and a negative would subtract.
+            _item.amount = Number(_item.amount);
+            if (!Number.isFinite(_item.amount) || _item.amount <= 0) {
+                console.warn(`[NFT] listItem rejected: invalid amount from ${seller}`);
+                return;
+            }
+        }
 
         if (_item.type.includes('relics')) {
             let relic = await ctx.db.collection('relics').findOne({ username: seller, type: _item.type, amount: { $gt: 0 } });
@@ -293,6 +313,17 @@ async function purchaseItem(memo, price, buyer) {
             await sendTransaction(buyer, price, `Refund: ${reason}`);
         };
 
+        // memo is player-written JSON. seller goes straight into Mongo filters, so it must be a plain
+        // string: an object such as {"$ne":""} used to match any seller's listing.
+        if (typeof memo.type !== 'string' || typeof memo.seller !== 'string') {
+            await refundBuyer('Invalid purchase memo');
+            return;
+        }
+        if (!HIVE_AMOUNT_RE.test(String(price))) {
+            await refundBuyer('The marketplace only accepts HIVE');
+            return;
+        }
+
         if (memo.type.includes('relics') || memo.type.includes('consumable') || isValidCoreType(memo.type)) {
             const isCore = isValidCoreType(memo.type);
             if (isCore && !(await isColonyBetaAllowed(ctx.db, buyer))) {
@@ -351,18 +382,28 @@ async function purchaseItem(memo, price, buyer) {
             }
 
             try {
-                await ctx.db.collection(collectionName).updateOne(
-                    { username: memo.seller, type: normalizedType },
+                // One conditional debit: it only applies while the listing still holds this many at
+                // the price that was checked above, so two purchases can't both take the same units.
+                const debit = await ctx.db.collection(collectionName).updateOne(
                     {
-                        $inc: { amount: -memo.amount },
-                        $set: memo.amount < item.market.amount
-                            ? { 'market.amount': item.market.amount - memo.amount }
-                            : { 'market.listed': false, 'market.amount': 0, 'market.price': 0, 'market.seller': null, 'market.created': 0 }
-                    }
+                        username: memo.seller, type: normalizedType,
+                        amount: { $gte: memo.amount },
+                        'market.listed': true, 'market.amount': { $gte: memo.amount }, 'market.price': item.market.price,
+                    },
+                    { $inc: { amount: -memo.amount, 'market.amount': -memo.amount } }
+                );
+                if (debit.modifiedCount !== 1) {
+                    await refundBuyer('Listing changed before the purchase completed');
+                    return;
+                }
+                await ctx.db.collection(collectionName).updateOne(
+                    { username: memo.seller, type: normalizedType, 'market.amount': { $lte: 0 } },
+                    { $set: { 'market.listed': false, 'market.amount': 0, 'market.price': 0, 'market.seller': null, 'market.created': 0 } }
                 );
 
+                // Credit the account that paid (the transfer sender), never the memo's buyer field.
                 await ctx.db.collection(collectionName).updateOne(
-                    { username: memo.buyer, type: normalizedType },
+                    { username: buyer, type: normalizedType },
                     {
                         $setOnInsert: {
                             version: 1,
@@ -372,10 +413,9 @@ async function purchaseItem(memo, price, buyer) {
                     },
                     { upsert: true }
                 );
+                refundNeeded = false;
 
                 await marketplaceLog('purchase', item.type, item.type, buyer, memo.seller, item_price, memo.marketplace, item.rarity, memo.amount);
-
-                refundNeeded = false;
 
                 let sellerAmount = amount * 0.95;
                 let feeAmount = amount * 0.05;
@@ -407,7 +447,7 @@ async function purchaseItem(memo, price, buyer) {
                 } else if (check.market.listed && parseFloat(check.market.price) === parseFloat(price) && check.market.seller == memo.seller && check.owner == memo.seller && !check.equiped) {
                     try {
                         const updateResult = await collection.updateOne(
-                            { item_number: check.item_number, 'market.listed': true, owner: memo.seller },
+                            { _id: check._id, 'market.listed': true, owner: memo.seller, equiped: { $ne: true } },
                             { $set: { owner: buyer, lastTransfer: Date.now(), market: { listed: false, seller: null, price: 0, sold: Date.now() } } }
                         );
                         if (updateResult.modifiedCount === 0) {
@@ -459,9 +499,13 @@ async function transferItem(_item, sender) {
             console.warn(`[NFT] transferItem rejected: invalid type '${_item.type}' from ${sender}`);
             return;
         }
+        if (typeof _item.receiver !== 'string' || !HIVE_ACCOUNT_RE.test(_item.receiver)) {
+            console.warn(`[NFT] transferItem rejected: invalid receiver from ${sender}`);
+            return;
+        }
         let collection = ctx.db.collection(_item.type);
-        let item = await collection.findOne({ item_number: parseInt(_item.item_number) });
-        if (item.owner == sender && item.equiped == false) {
+        let item = await collection.findOne({ item_number: parseInt(_item.item_number), owner: sender });
+        if (item && item.equiped == false) {
             if (item.lastTransfer != null) {
                 if (Date.now() - item.lastTransfer < 86400000) {
                     console.log('Item was transferred less than 24 hours ago, cannot transfer');
@@ -472,7 +516,11 @@ async function transferItem(_item, sender) {
             if (item.market.listed == true) {
                 console.log('Item is listed in marketplace cannot be transferred');
             } else {
-                await collection.updateOne({ item_number: item.item_number }, { $set: { owner: _item.receiver, lastTransfer: Date.now() } });
+                const moved = await collection.updateOne(
+                    { _id: item._id, owner: sender, equiped: { $ne: true }, 'market.listed': { $ne: true } },
+                    { $set: { owner: _item.receiver, lastTransfer: Date.now() } }
+                );
+                if (moved.modifiedCount !== 1) return;
                 webhook("Item Transferred", `Item ${item.name} was transferred from ${sender} to ${_item.receiver}`, item.rarity, item.attributes, '#c2fffe', item.id);
                 marketplaceLog('transfer', item.id, item.item_number, _item.receiver, sender, null, null, item.rarity, 1);
             }

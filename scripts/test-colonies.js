@@ -313,6 +313,7 @@ async function run() {
     const settled = await settleColonyWeek({
         db,
         now: weekEnd + 1000,
+        _getJackpotBlock: async () => ({ num: 1, id: 'test-block-id' }),
         _issueManyToken: async (args) => {
             issuedCalls.push(args);
             return [{ result: { id: 'tx_weekly_payout_1' } }];

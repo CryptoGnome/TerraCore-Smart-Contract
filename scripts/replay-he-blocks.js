@@ -13,6 +13,13 @@
 // Run while tc-terracore is up: queued ops (upgrades/forges/crates) are inserted into
 // he-transactions here and drained by the live process's checkTransactions loop.
 
+// RETIRED 2026-12-17: SCRAP and FLUX moved from Hive Engine to HiveDEX. The live process resumes
+// token events from its own cursor (Mongo cursors._id='hivedex_events'), so there is no gap to replay,
+// and this script would feed old Hive Engine blocks to handlers that no longer read them.
+console.error('replay-he-blocks.js is retired: token events now come from HiveDEX and resume from a saved cursor.');
+console.error('Only if that cursor was lost: node scripts/replay-hivedex-events.js <startEventId> [endEventId] [--apply]');
+process.exit(1);
+
 const path = require('path');
 require('dotenv').config({ path: path.join(__dirname, '../.env') });
 

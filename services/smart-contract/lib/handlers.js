@@ -38,9 +38,16 @@ async function handleOperation(operation, blockId, trxId) {
     }
 
     if (operation[0] === 'custom_json' && operation[1].id === 'terracore_battle') {
-        const data = JSON.parse(operation[1].json);
         const user = extractUser(operation[1]);
         if (!user) return;
+        let data;
+        try {
+            data = JSON.parse(operation[1].json);
+        } catch {
+            console.warn(`[SC] battle: invalid JSON from ${user}`);
+            return;
+        }
+        if (!data || typeof data.target !== 'string') return;
         console.log(`[SC] battle: ${user} → ${data.target}`);
         await sendTransaction(user, 'battle', data.target, blockId, trxId, Date.now());
     }
@@ -55,7 +62,7 @@ async function handleOperation(operation, blockId, trxId) {
             console.warn(`[SC] quest-collect: invalid JSON from ${user}`);
             return;
         }
-        if (!data.quest_id) return;
+        if (!data || typeof data !== 'object' || !data.quest_id) return;
         console.log(`[SC] quest-collect: ${user} quest=${data.quest_id}`);
         await sendTransaction(user, 'collect', data.quest_id, blockId, trxId);
     }
@@ -70,6 +77,7 @@ async function handleOperation(operation, blockId, trxId) {
             console.warn(`[SC] colony-collect: invalid JSON from ${user}`);
             return;
         }
+        if (!data || typeof data !== 'object') return;
         const planet = (typeof data.planet === 'string' && data.planet.trim()) ? data.planet.trim().toLowerCase() : 'all';
         console.log(`[SC] colony-collect: ${user} planet=${planet}`);
         await sendTransaction(user, 'colony_collect', planet, blockId, trxId);
@@ -85,6 +93,7 @@ async function handleOperation(operation, blockId, trxId) {
             console.warn(`[SC] colony-codex-claim: invalid JSON from ${user}`);
             return;
         }
+        if (!data || typeof data !== 'object') return;
         const scope = (typeof data.scope === 'string' && data.scope.trim()) ? data.scope.trim().toLowerCase() : '';
         if (!scope) return;
         console.log(`[SC] colony-codex-claim: ${user} scope=${scope}`);

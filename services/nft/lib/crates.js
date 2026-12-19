@@ -4,6 +4,7 @@ const ctx = require('../context');
 const { webhook3 } = require('./webhooks');
 const { createSeed, generateRandomNumber } = require('../../../shared/rng');
 const { rollItemRarity, rollItemAttributes } = require('./crate-loot');
+const { allocateItemNumber } = require('../../hive-engine/lib/colonies');
 
 async function open_crate(owner, _rarity, blockId, trxId, hash, depth = 0) {
     try {
@@ -64,23 +65,20 @@ async function open_crate(owner, _rarity, blockId, trxId, hash, depth = 0) {
             item.attributes = attribute_list;
             item.market = find.market;
 
-            let check = await ctx.db.collection('crates').findOne({ owner: owner, rarity: _rarity, 'market.listed': false });
+            // Take the crate and the item number atomically: the old read-then-write let one crate
+            // mint twice and let two mints share a number (boss and colony mints use the same counter).
+            let check = await ctx.db.collection('crates').findOneAndDelete({ owner: owner, rarity: _rarity, 'market.listed': false });
             if (check != null) {
                 console.log("Minted item: " + item.name + " with id: " + item.id + " with rarity: " + item.rarity + " with attributes: " + JSON.stringify(item.attributes));
-                let count = await ctx.db.collection('item-count').findOne({ supply: 'total' });
-                var new_count = count.count += 1;
-                item.item_number = new_count;
-                let check2 = await ctx.db.collection('items').findOne({ item_number: new_count });
-                if (check2 == null) {
-                    await ctx.db.collection('item-count').updateOne({ supply: "total" }, { $set: { count: new_count } });
-                    await ctx.db.collection('crates').deleteOne({ owner: owner, rarity: _rarity, 'market.listed': false });
+                try {
+                    item.item_number = await allocateItemNumber(ctx.db);
                     await ctx.db.collection('items').insertOne(item);
-                    webhook3('New Item Minted', item.name + ' NFT #' + item.item_number.toString() + ' has been minted by: ' + owner, item.rarity, item.attributes, '#a538ff', item.id);
-                    await ctx.db.collection('nft-mints').insertOne({ item_id: item.id, item_number: item.item_number, rarity: rarity, owner: owner, type: type, attributes: item.attributes, edition: item.edition, seed: seed, roll: originalRandom, timestamp: Date.now() });
-                } else {
-                    console.log('Item number: ' + new_count + ' already taken');
-                    return;
+                } catch (err) {
+                    await ctx.db.collection('crates').insertOne(check);
+                    throw err;
                 }
+                webhook3('New Item Minted', item.name + ' NFT #' + item.item_number.toString() + ' has been minted by: ' + owner, item.rarity, item.attributes, '#a538ff', item.id);
+                await ctx.db.collection('nft-mints').insertOne({ item_id: item.id, item_number: item.item_number, rarity: rarity, owner: owner, type: type, attributes: item.attributes, edition: item.edition, seed: seed, roll: originalRandom, timestamp: Date.now() });
             } else {
                 console.log("No crate found for user: " + owner + " with rarity: " + rarity);
                 return;

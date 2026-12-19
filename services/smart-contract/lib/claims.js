@@ -3,6 +3,7 @@ const ctx = require('../context');
 const { webhook } = require('./webhooks');
 const { computeCurrentScrap } = require('../../../shared/mining');
 const { issueToken, toRawAmount } = require('../../../shared/hivedex');
+const { logError } = require('../../../shared/error-logger');
 
 async function storeClaim(username, qty, status = 'success') {
     try {
@@ -72,16 +73,31 @@ async function claim(username) {
             return true;
         }
 
-        const claimSuccess = await issueToken({
-            hive: ctx.hive,
-            wif: ctx.wif,
-            account: 'terracore',
-            symbol: 'SCRAP',
-            to: username,
-            amount: qty,
-            memo: 'terracore_claim_mint',
-            precision: 8,
-        });
+        // issueToken throws on any broadcast error. Before, that skipped the revert below and the
+        // player's stash stayed at 0 with nothing minted.
+        let claimSuccess = false;
+        try {
+            claimSuccess = await issueToken({
+                hive: ctx.hive,
+                wif: ctx.wif,
+                account: 'terracore',
+                symbol: 'SCRAP',
+                to: username,
+                amount: qty,
+                memo: 'terracore_claim_mint',
+                precision: 8,
+            });
+        } catch (err) {
+            const message = (err && err.message) ? err.message : String(err);
+            // A timeout or dropped connection can mean the mint landed anyway. Handing the SCRAP back
+            // would then pay twice, so keep the reserve and leave a pending record to settle by hand.
+            if (/timed? ?out|ETIMEDOUT|ECONNRESET|socket hang up|\b50[234]\b|network|fetch failed/i.test(message)) {
+                await storeClaim(username, qty, 'pending');
+                logError('SC_CLAIM_MINT_UNCERTAIN', err, { fn: 'claim', username, service: 'SC', extra: { qty } });
+                return true;
+            }
+            console.error('[SC] claim mint rejected for ' + username + ': ' + message);
+        }
 
         if (!claimSuccess) {
             // Revert the atomic reserve so the player can retry

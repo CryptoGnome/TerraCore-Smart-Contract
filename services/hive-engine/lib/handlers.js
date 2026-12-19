@@ -1,3 +1,4 @@
+const ctx = require('../context');
 const { sendTransaction } = require('./queue');
 const { storeHash, storeRejectedHash, checkHash } = require('./hashes');
 const { bossFight, getExpectedFluxCost } = require('./boss');
@@ -16,6 +17,24 @@ const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
 const { fromRawAmount, toRawAmount } = require('../../../shared/hivedex');
 const { refundFlux } = require('./refunds');
+const { sleep } = require('../../../shared/retry');
+const { createSeed } = require('../../../shared/rng');
+
+// The id of the L1 block that carried an event. Random outcomes are seeded with it because it is the
+// one input the player cannot know when signing: memo text and transaction id are both chosen (or
+// grindable) by the signer, so a seed built only from those lets them pick a winning roll in advance.
+async function getL1BlockId(blockNum) {
+    for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+            const block = await ctx.hive.api.getBlockAsync(blockNum);
+            if (block && block.block_id) return block.block_id;
+        } catch (err) {
+            console.warn(`[HiveDEX] block ${blockNum} lookup failed (attempt ${attempt + 1}): ${err.message}`);
+        }
+        await sleep(1000);
+    }
+    return null;
+}
 
 async function handleHiveDexEvent(ev) {
     if (!ev || !ev.kind || !ev.details) return;
@@ -111,7 +130,11 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await craftColonyGear(from, planetSlug, slot, quantity, ev.tx_id);
+            // SCRAP is already burned and can't be refunded here, so if the block can't be read the
+            // craft still runs on the old seed rather than taking the payment for nothing.
+            const blockId = await getL1BlockId(ev.block_num);
+            if (!blockId) logError('HE_SEED_BLOCK_MISSING', new Error(`no block id for ${ev.block_num}`), { fn: 'craftColonyGear', username: from, service: 'HE' });
+            await craftColonyGear(from, planetSlug, slot, quantity, ev.tx_id, { blockId });
         } else if (event == 'terracore_colony_rarity') {
             const memoParts = hashStore.split('-');
             const itemNumber = parseInt(memoParts[1], 10);
@@ -121,7 +144,9 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await upgradeColonyGearRarity(from, itemNumber, quantity, ev.tx_id);
+            const blockId = await getL1BlockId(ev.block_num);
+            if (!blockId) logError('HE_SEED_BLOCK_MISSING', new Error(`no block id for ${ev.block_num}`), { fn: 'upgradeColonyGearRarity', username: from, service: 'HE' });
+            await upgradeColonyGearRarity(from, itemNumber, quantity, ev.tx_id, { blockId });
         } else if (event == 'terracore_colony_brew') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -200,10 +225,19 @@ async function handleHiveDexEvent(ev) {
                     return;
                 }
 
+                // The roll is seeded with the block id. Without it there is no fair roll, so the FLUX
+                // goes back (stored with amount 0, like the other refunds above).
+                const blockId = await getL1BlockId(ev.block_num);
+                if (!blockId) {
+                    await storeHash(hash, from, 0, dedupKey);
+                    await refundFlux(from, details.amount, 'Could not read the block for this fight, please try again', dedupKey);
+                    return;
+                }
+
                 // Store key before fight to prevent replay
                 await storeHash(hash, from, qtyNum, dedupKey);
                 const excessRaw = BigInt(details.amount) - BigInt(toRawAmount(expectedFlux, 8));
-                bossFight(from, planet, hash)
+                bossFight(from, planet, createSeed(blockId, ev.tx_id, hash))
                     .then(async result => {
                         console.log(`[HiveDEX] boss-fight result: ${from} → ${planet}:`, result);
                         if (result && result.rejected) {

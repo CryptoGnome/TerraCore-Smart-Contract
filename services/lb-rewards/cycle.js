@@ -226,6 +226,20 @@ async function sendHive(to, amount, memo) {
     });
 }
 
+// Reference price for treasury trades, from signals that take real volume or time to move: the 24h
+// candle VWAP, the last trade, and the average of the stored oracle history. best_ask is never used
+// (anyone can post an ask at any price). Pass Math.min when buying (never pay above the lowest signal)
+// and Math.max when selling (never list below the highest). null means no usable price: do not trade.
+async function getTreasuryRefPrice(symbol, market, pick) {
+    const last = market ? Number(market.last_price_hive) : NaN;
+    const oracle = await getOracleMarketPrice(symbol, { last_price_hive: last });
+    const feed = await ctx.client.db('terracore').collection('price_feed').findOne({ date: 'global' });
+    const history = feed && feed[`${symbol.toLowerCase()}_price_history`];
+    const twap = Array.isArray(history) && history.length > 0 ? history.reduce((a, b) => a + b, 0) / history.length : NaN;
+    const signals = [oracle.price, last, twap].filter(p => Number.isFinite(p) && p > 0);
+    return signals.length > 0 ? pick(...signals) : null;
+}
+
 async function distributeRevenue() {
     // Gated OFF by default until ENABLE_REVENUE_SWEEP=true is set in .env.
     if (process.env.ENABLE_REVENUE_SWEEP !== 'true') {
@@ -254,13 +268,19 @@ async function distributeRevenue() {
         }
 
         // Step 1: 50% SCRAP buyback via HiveDEX zero-custody order book sweep
-        const buybackBudget = Math.floor(excess * 0.5 * 1000) / 1000;
+        // Capped per cycle so one bad price or a balance spike can't be spent in a single sweep.
+        const rawCap = Number(process.env.REVENUE_MAX_BUYBACK_HIVE || 100);
+        const maxBuybackHive = Number.isFinite(rawCap) && rawCap > 0 ? rawCap : 100;
+        const buybackBudget = Math.min(Math.floor(excess * 0.5 * 1000) / 1000, maxBuybackHive);
         const marketsData = await getMarkets();
         const scrapMarket = (marketsData.markets || []).find(m => m.symbol === 'SCRAP');
-        const refPrice = scrapMarket ? (scrapMarket.last_price_hive || scrapMarket.best_ask_hive) : null;
-        const maxUnitPriceHive = (Number.isFinite(refPrice) && refPrice > 0)
-            ? refPrice * (1 + maxSlippagePct / 100)
-            : null;
+        const refPrice = await getTreasuryRefPrice('SCRAP', scrapMarket, Math.min);
+        if (refPrice === null) {
+            // No price limit would mean buying at whatever the cheapest ask happens to be.
+            console.log('[Revenue] No trustworthy SCRAP reference price — skipping buyback and distribution this cycle');
+            return;
+        }
+        const maxUnitPriceHive = refPrice * (1 + maxSlippagePct / 100);
 
         console.log(`[Revenue] Sweeping up to ${buybackBudget.toFixed(3)} HIVE into SCRAP on HiveDEX (ref=${refPrice}, maxPrice=${maxUnitPriceHive ? maxUnitPriceHive.toFixed(8) : 'none'})`);
         const sweep = await sweepOrderBook({
@@ -317,7 +337,7 @@ async function manageFlux() {
         if (flux > 5) {
             const marketsData = await getMarkets();
             const fluxMarket = (marketsData.markets || []).find(m => m.symbol === 'FLUX');
-            const refPrice = fluxMarket ? (fluxMarket.last_price_hive || fluxMarket.best_ask_hive) : null;
+            const refPrice = await getTreasuryRefPrice('FLUX', fluxMarket, Math.max);
 
             if (!Number.isFinite(refPrice) || refPrice <= 0) {
                 console.log('[FLUX] No reference FLUX price on HiveDEX /v1/markets yet (Day 0) — deferring FLUX burn and sell orders');
@@ -705,7 +725,21 @@ async function cleanupExpiredQuests() {
 
 // ─── Colonies Weekly 70% Pool & 5% Jackpot Settlement ─────────────────────────
 
-async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyToken = issueManyToken } = {}) {
+// The jackpot draw is seeded with the id of the newest irreversible L1 block at settlement time.
+// The old seed (week id + totals) was known to everyone before the week closed, so the winner could
+// be worked out, and steered with a last-minute burn.
+async function getJackpotBlock() {
+    try {
+        const props = await ctx.hive.api.getDynamicGlobalPropertiesAsync();
+        const num = props.last_irreversible_block_num;
+        const block = await ctx.hive.api.getBlockAsync(num);
+        return block && block.block_id ? { num, id: block.block_id } : null;
+    } catch (err) {
+        return null;
+    }
+}
+
+async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyToken = issueManyToken, _getJackpotBlock = getJackpotBlock } = {}) {
     try {
         const db = dbOverride || ctx.client.db('terracore');
         const weeksCol = db.collection('colony-weeks');
@@ -714,6 +748,13 @@ async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyTo
         // Find any prior open week whose Sunday 00:00 UTC end time has passed
         const dueWeeks = await weeksCol.find({ status: 'open', week_end: { $lte: now } }).sort({ week_start: 1 }).toArray();
         if (dueWeeks.length === 0) return [];
+
+        // Read before any week is locked, so a failed lookup just means "settle next cycle".
+        const jackpotBlock = await _getJackpotBlock();
+        if (!jackpotBlock) {
+            console.warn('[ColonyPool] Could not read an L1 block for the jackpot seed — settling next cycle');
+            return [];
+        }
 
         const settledResults = [];
 
@@ -764,7 +805,7 @@ async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyTo
             // 1. Seeded weighted jackpot draw across entries (by tickets)
             let jackpotWinner = null;
             if (jackpotScrap > 0 && totalTickets > 0) {
-                const rng = seedrandom(`colony-jackpot:${week._id}:${totalBurned}:${totalTickets}`);
+                const rng = seedrandom(`colony-jackpot:${week._id}:${jackpotBlock.id}:${totalBurned}:${totalTickets}`);
                 let roll = rng() * totalTickets;
                 for (const e of entries) {
                     const t = Number(e.tickets || 0);
@@ -852,6 +893,8 @@ async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyTo
                         jackpot_scrap: jackpotScrap,
                         share_pool_scrap: sharePoolScrap,
                         jackpot_winner: jackpotWinner,
+                        jackpot_block_num: jackpotBlock.num,
+                        jackpot_block_id: jackpotBlock.id,
                         payout_count: recipients.length,
                         payout_total: payoutTotal,
                         payout_trx_ids: trxIds,

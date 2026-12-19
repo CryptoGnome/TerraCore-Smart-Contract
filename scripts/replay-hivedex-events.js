@@ -93,6 +93,7 @@ async function main() {
         ctx.db          = db;
         ctx.client      = client;
         ctx.wif         = process.env.ACTIVE_KEY;
+        ctx.hive        = require('@hiveio/hive-js'); // boss fights and crafts read the L1 block id for their seed
         ctx.hook        = new Webhook(process.env.HE_DISCORD_WEBHOOK);
         ctx.market_hook = new Webhook(process.env.HE_MARKET_WEBHOOK);
         ctx.boss_hook   = new Webhook(process.env.HE_BOSS_WEBHOOK);

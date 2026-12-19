@@ -111,6 +111,8 @@ async function battle(username, _target, blockId, trxId, hash) {
         if (!target.lastBattle) {
             target.lastBattle = Date.now() - 60000;
             await collection.updateOne({ username: _target }, { $set: { lastBattle: target.lastBattle }, $inc: { version: 1 } });
+            // Keep the local copy in step, or the version-checked write below can never match.
+            target.version = (target.version || 0) + 1;
         }
 
         if (Date.now() - target.lastBattle < 60000) {
@@ -134,6 +136,7 @@ async function battle(username, _target, blockId, trxId, hash) {
 
             if (user.consumables.focus > 0) {
                 await collection.updateOne({ username: username }, { $inc: { 'consumables.focus': -1, version: 1 } });
+                user.version = (user.version || 0) + 1;
             }
 
             if (isNaN(scrapToSteal)) {
@@ -159,6 +162,10 @@ async function battle(username, _target, blockId, trxId, hash) {
                     return true;
                 }
 
+                // The two sides are written one after the other, target first, and each side is applied
+                // exactly once. The old two-update bulkWrite could apply one side, miss the other on a
+                // stale version, then redo the whole battle: SCRAP was created or destroyed.
+                let targetDebited = false;
                 for (let i = 0; i < maxAttempts; i++) {
                     if (i > 0) {
                         // Re-read on retry to get fresh scrap values and versions
@@ -168,25 +175,39 @@ async function battle(username, _target, blockId, trxId, hash) {
                         if (!currentUser || !currentTarget) break;
                         ({ current: currentAttacks, newLastregen } = computeCurrentAttacks(currentUser, attackIntervalMs));
                         userCurrentScrap   = computeCurrentScrap(currentUser);
-                        targetCurrentScrap = computeCurrentScrap(currentTarget);
-                        currentSteal = computeStealAmount(targetCurrentScrap, roll, userCurrentScrap, staked, stealModifiers);
-                        currentSteal = parseFloat(currentSteal.toFixed(3));
-                        if (currentSteal <= 0) break;
+                        if (!targetDebited) {
+                            targetCurrentScrap = computeCurrentScrap(currentTarget);
+                            currentSteal = computeStealAmount(targetCurrentScrap, roll, userCurrentScrap, staked, stealModifiers);
+                            currentSteal = parseFloat(currentSteal.toFixed(3));
+                            if (currentSteal <= 0) break;
+                        }
                     }
 
-                    const newScrap       = parseFloat((userCurrentScrap + currentSteal).toFixed(3));
-                    const newTargetScrap = parseFloat(Math.max(targetCurrentScrap - currentSteal, 0).toFixed(3));
-
                     const battleNow = Date.now();
-                    const bulkOps = [
-                        { updateOne: { filter: { username: _target,  version: currentTarget.version }, update: { $set: { scrap: newTargetScrap, cooldown: battleNow, lastBattle: battleNow }, $inc: { version: 1 } } } },
-                        { updateOne: { filter: { username: username, version: currentUser.version   }, update: { $set: { scrap: newScrap, cooldown: battleNow, attacks: currentAttacks - 1, lastregen: newLastregen, lastBattle: battleNow }, $inc: { version: 1 } } } }
-                    ];
-                    const res = await collection.bulkWrite(bulkOps);
-                    if (res.modifiedCount === 2) {
-                        await ctx.db.collection('battle_logs').insertOne({ username: username, attacked: _target, scrap: currentSteal, seed: seed, roll: roll, timestamp: Date.now() });
-                        webhook('New Battle Log', 'User ' + username + ' stole ' + currentSteal.toString() + ' scrap from ' + _target + ' with a ' + roll.toFixed(2) + '% roll', '#f55a42');
-                        return true;
+                    if (!targetDebited) {
+                        const newTargetScrap = parseFloat(Math.max(targetCurrentScrap - currentSteal, 0).toFixed(3));
+                        const t = await collection.updateOne(
+                            { username: _target, version: currentTarget.version },
+                            { $set: { scrap: newTargetScrap, cooldown: battleNow, lastBattle: battleNow }, $inc: { version: 1 } }
+                        );
+                        targetDebited = t.modifiedCount === 1;
+                    }
+                    if (targetDebited) {
+                        const newScrap = parseFloat((userCurrentScrap + currentSteal).toFixed(3));
+                        let u = await collection.updateOne(
+                            { username: username, version: currentUser.version },
+                            { $set: { scrap: newScrap, cooldown: battleNow, attacks: currentAttacks - 1, lastregen: newLastregen, lastBattle: battleNow }, $inc: { version: 1 } }
+                        );
+                        if (u.modifiedCount !== 1 && i === maxAttempts - 1) {
+                            // Last try and the attacker's doc keeps changing: the target is already
+                            // debited, so credit the stolen amount without the version check.
+                            u = await collection.updateOne({ username: username }, { $inc: { scrap: currentSteal, attacks: -1, version: 1 }, $set: { lastBattle: battleNow } });
+                        }
+                        if (u.modifiedCount === 1) {
+                            await ctx.db.collection('battle_logs').insertOne({ username: username, attacked: _target, scrap: currentSteal, seed: seed, roll: roll, timestamp: Date.now() });
+                            webhook('New Battle Log', 'User ' + username + ' stole ' + currentSteal.toString() + ' scrap from ' + _target + ' with a ' + roll.toFixed(2) + '% roll', '#f55a42');
+                            return true;
+                        }
                     }
                     await new Promise(resolve => setTimeout(resolve, delay));
                     delay *= 1.2;

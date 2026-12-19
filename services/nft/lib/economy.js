@@ -46,7 +46,7 @@ async function forgeCrate(owner, type) {
         }
 
         collection = ctx.db.collection('crates');
-        let count = await ctx.db.collection('crate-count').findOne({ supply: 'total' });
+        let count = await ctx.db.collection('crate-count').findOneAndUpdate({ supply: 'total' }, { $inc: { count: 1 } });
 
         let crate = new Object();
         crate.name = rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' Loot Crate';
@@ -67,7 +67,6 @@ async function forgeCrate(owner, type) {
 
         await collection.insertOne(crate);
         console.log('Minted crate: ' + crate.name + ' with rarity: ' + crate.rarity + ' with owner: ' + crate.owner + ' with item number: ' + crate.item_number);
-        await ctx.db.collection('crate-count').updateOne({ supply: 'total' }, { $inc: { count: 1 } });
         await ctx.db.collection('relics').updateOne({ username: owner, type: type }, { $inc: { amount: -100 } });
         await ctx.db.collection('nft-drops').insertOne({ name: crate.name, rarity: crate.rarity, owner: crate.owner, item_number: crate.item_number, purchased: false, relic: true, time: new Date() });
 

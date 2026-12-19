@@ -58,7 +58,8 @@ async function mintCrate(owner, _planet, droproll, luck, seed) {
         console.log('Drop: ' + drop);
 
         if (drop == 'crate') {
-            let count = await ctx.db.collection('crate-count').findOne({ supply: 'total' });
+            // Atomic: returns the pre-increment doc, so two mints can't read the same count.
+            let count = await ctx.db.collection('crate-count').findOneAndUpdate({ supply: 'total' }, { $inc: { count: 1 } });
             let crate = {
                 name: rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' Loot Crate',
                 rarity: rarity, owner: owner, item_number: count.count + 1,
@@ -69,7 +70,6 @@ async function mintCrate(owner, _planet, droproll, luck, seed) {
             await ctx.db.collection('crates').insertOne(crate);
             console.log('Minted crate: ' + crate.name + ' for ' + crate.owner + ' #' + crate.item_number);
             crateDropWebhook(crate.owner, crate.name, crate.item_number, crate.rarity, _planet);
-            await ctx.db.collection('crate-count').updateOne({ supply: 'total' }, { $inc: { count: 1 } });
             await ctx.db.collection('boss-log').insertOne({ username: crate.owner, planet: _planet, result: true, roll: droproll, luck: luck, rarity: crate.rarity, drop: 'crate', time: Date.now() });
             await ctx.db.collection('nft-drops').insertOne({ name: crate.name, rarity: crate.rarity, owner: crate.owner, item_number: crate.item_number, purchased: false, time: new Date() });
             return drop;
@@ -286,7 +286,7 @@ async function buy_crate(owner, quantity, rarity = 'common') {
             return true;
         }
 
-        const count = await ctx.db.collection('crate-count').findOne({ supply: 'total' });
+        const count = await ctx.db.collection('crate-count').findOneAndUpdate({ supply: 'total' }, { $inc: { count: 1 } });
         const crateName = rarity.charAt(0).toUpperCase() + rarity.slice(1) + ' Loot Crate';
         const crate = {
             name: crateName, rarity: rarity, owner: owner,
@@ -298,7 +298,6 @@ async function buy_crate(owner, quantity, rarity = 'common') {
         await ctx.db.collection('crates').insertOne(crate);
         console.log(`Crate Purchased: ${crate.name} for ${crate.owner} #${crate.item_number}`);
         marketWebhook('Crate Purchased', `${crate.name} for ${crate.owner} #${crate.item_number}`, RARITY_COLORS[rarity] ?? '#aaaaaa');
-        await ctx.db.collection('crate-count').updateOne({ supply: 'total' }, { $inc: { count: 1 } });
         await ctx.db.collection('nft-drops').insertOne({ name: crate.name, rarity: crate.rarity, owner: crate.owner, item_number: crate.item_number, purchased: true, cost: expectedCost, time: new Date() });
         await ctx.db.collection('players').updateOne({ username: owner }, { $set: { last_upgrade_time: Date.now() }, $inc: { version: 1 } });
 

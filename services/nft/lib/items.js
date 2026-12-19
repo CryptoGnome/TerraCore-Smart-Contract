@@ -37,8 +37,9 @@ async function equipItem(username, item_number) {
 
         if (user) {
             item_number = parseInt(item_number);
-            if (await hasItem(username, item_number)) {
-                const item = await ctx.db.collection('items').findOne({ item_number: item_number });
+            // Look the item up by owner too: item numbers are not unique in old data.
+            const item = await ctx.db.collection('items').findOne({ owner: username, item_number: item_number });
+            if (item) {
 
                 if (item.market.listed) {
                     console.log(`User: ${username} item is listed in marketplace, cannot equip!`);
@@ -87,21 +88,24 @@ async function equipItem(username, item_number) {
                     attributes: item.attributes
                 };
 
+                // Claim the item first, and only if it is still this player's, unlisted and unequipped.
+                // The checks above ran on a read that can be over a second old (the unequip wait), in
+                // which time the item could be transferred or listed: the stats then stayed on the
+                // old owner while the new owner equipped the same item.
+                const updateResult = await ctx.db.collection('items').updateOne(
+                    { _id: item._id, owner: username, equiped: { $ne: true }, salvaged: { $ne: true }, 'market.listed': { $ne: true } },
+                    { $set: { equiped: true }, $inc: { version: 1 } }
+                );
+                if (updateResult.modifiedCount !== 1) {
+                    console.log(`User: ${username} item ${item_number} is no longer available to equip`);
+                    return;
+                }
+
                 await ctx.db.collection('players').updateOne(
                     { username: username },
                     { $set: { items: user.items }, $inc: { version: 1 } }
                 );
-
-                const updateResult = await ctx.db.collection('items').updateOne(
-                    { item_number: item_number },
-                    { $set: { equiped: true }, $inc: { version: 1 } }
-                );
-
-                if (updateResult.modifiedCount > 0) {
-                    console.log(`User: ${username} equipped item: ${item_number}`);
-                } else {
-                    console.log(`Failed to update item: ${item_number} as equipped.`);
-                }
+                console.log(`User: ${username} equipped item: ${item_number}`);
             } else {
                 console.log(`User: ${username} does not have item: ${item_number}`);
             }
@@ -225,9 +229,18 @@ async function salvageNFT(username, item_number) {
 
         if (item.salvaged == undefined || item.salvaged == false) {
             console.log('Item: ' + item_number + ' has not been salvaged yet');
+            // Mark this exact document salvaged before minting. Writing by item_number after the mint
+            // could hit a different document with the same number and leave this one salvageable again.
+            const lock = await collection.updateOne(
+                { _id: item._id, owner: username, salvaged: { $ne: true }, equiped: { $ne: true }, 'market.listed': { $ne: true } },
+                { $set: { salvaged: true, equiped: false, owner: null, market: { listed: false, price: 0 } } }
+            );
+            if (lock.modifiedCount === 0) return false;
             let mint = await mintFLUX(username, value);
+            if (!mint) {
+                await collection.updateOne({ _id: item._id }, { $set: { salvaged: false, equiped: item.equiped, owner: item.owner, market: item.market } });
+            }
             if (mint) {
-                await collection.updateOne({ item_number: item_number }, { $set: { salvaged: true, equiped: false, owner: null, market: { listed: false, price: 0 } } });
                 await ctx.db.collection('salvage-log').insertOne({ username: username, item_number: item_number, value: value, time: Date.now() });
                 console.log(`[NFT] salvage success: ${username} salvaged item #${item_number} (${item.rarity} ${item.type}) for ${value} FLUX`);
                 webhook2("Item #" + item_number + " Salvaged", "User: " + username + " salvaged a " + item.rarity + " " + item.type + " item for " + value + " $FLUX", "#00ff00");

@@ -15,10 +15,41 @@ function extractUser(op) {
     return auths[0] || posting[0] || null;
 }
 
+// Player-supplied custom_json: anything that is not a JSON object (or array of objects) is ignored
+// instead of throwing — a throw here used to stall the whole L1 block loop.
+function parseJson(op) {
+    try {
+        const data = JSON.parse(op.json);
+        return (data && typeof data === 'object') ? data : null;
+    } catch {
+        return null;
+    }
+}
+
+// Batched ops (equip / unequip / open crate) accept one object or an array of them, at most this many.
+const MAX_BATCH = 50;
+function asBatch(data) {
+    return (Array.isArray(data) ? data.slice(0, MAX_BATCH) : [data]).filter(d => d && typeof d === 'object');
+}
+
 async function handleOperation(operation, blockId, trxId, hash) {
     if (operation[0] === 'transfer' && operation[1].to == 'terracore.market') {
         const from = operation[1].from;
         const amount = operation[1].amount;
+
+        // Each deposit is handled once. Replaying a block range (replay-l1-blocks.js) used to refund
+        // stray deposits again and refund buyers whose purchase had already gone through.
+        if (trxId) {
+            try {
+                await ctx.db.collection('market-deposits').insertOne({ _id: `${trxId}-${hash}`, from: from, amount: amount, time: Date.now() });
+            } catch (err) {
+                if (err && err.code === 11000) {
+                    console.warn(`[NFT] deposit ${trxId}-${hash} from ${from} already handled, skipping`);
+                    return;
+                }
+                throw err;
+            }
+        }
 
         // Refund HIVE that doesn't result in a successful purchase, so it's never stranded
         // in the market account. Valid-purchase failures are refunded inside purchaseItem;
@@ -48,47 +79,39 @@ async function handleOperation(operation, blockId, trxId, hash) {
 
     if (operation[0] === 'custom_json' && operation[1].id == 'tm_create') {
         const auths = Array.isArray(operation[1].required_auths) ? operation[1].required_auths : [];
-        if (auths[0]) {
-            var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
+        if (auths[0] && data && typeof data.type === 'string') {
             console.log(`[NFT] list-item: ${auths[0]}`);
             await listItem(data, auths[0]);
         }
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'tm_cancel') {
-        var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
         const user = extractUser(operation[1]);
-        if (!user) return;
+        if (!user || !data || typeof data.type !== 'string') return;
         console.log(`[NFT] cancel-listing: ${user}`);
         await cancelItem(data, user);
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'tm_transfer') {
         const auths = Array.isArray(operation[1].required_auths) ? operation[1].required_auths : [];
-        if (auths[0]) {
-            var data = JSON.parse(operation[1].json);
-            console.log(`[NFT] transfer-item: ${auths[0]} → ${data.to}`);
+        var data = parseJson(operation[1]);
+        if (auths[0] && data && typeof data.type === 'string') {
+            console.log(`[NFT] transfer-item: ${auths[0]} → ${data.receiver}`);
             await transferItem(data, auths[0]);
         }
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_open_crate') {
-        var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
         const user = extractUser(operation[1]);
-        if (!user) return;
+        if (!user || !data) return;
         var collection = ctx.db.collection('crates');
 
-        if (data.length != undefined) {
-            for (let i = 0; i < data.length; i++) {
-                var rarity = data[i].crate_type;
-                let item = await collection.findOne({ owner: user, rarity: rarity });
-                if (item != null) {
-                    console.log(`[NFT] open-crate: ${user} (${rarity})`);
-                    queOpenCrates(user, rarity, blockId, trxId, hash);
-                }
-            }
-        } else {
-            var rarity = data.crate_type;
+        for (const entry of asBatch(data)) {
+            var rarity = entry.crate_type;
+            if (typeof rarity !== 'string') continue;
             let item = await collection.findOne({ owner: user, rarity: rarity });
             if (item != null) {
                 console.log(`[NFT] open-crate: ${user} (${rarity})`);
@@ -98,39 +121,31 @@ async function handleOperation(operation, blockId, trxId, hash) {
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_equip') {
-        var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
         const user = extractUser(operation[1]);
-        if (!user) return;
-        if (data.length != undefined) {
-            console.log(`[NFT] equip: ${user} (${data.length} items)`);
-            for (var i = 0; i < data.length; i++) {
-                queEquip(user, data[i].item_number, 'equip');
-            }
-        } else {
-            console.log(`[NFT] equip: ${user} item #${data.item_number}`);
-            queEquip(user, data.item_number, 'equip');
+        if (!user || !data) return;
+        const batch = asBatch(data);
+        console.log(`[NFT] equip: ${user} (${batch.length} items)`);
+        for (const entry of batch) {
+            queEquip(user, entry.item_number, 'equip');
         }
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_unequip') {
-        var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
         const user = extractUser(operation[1]);
-        if (!user) return;
-        if (data.length != undefined) {
-            console.log(`[NFT] unequip: ${user} (${data.length} items)`);
-            for (var i = 0; i < data.length; i++) {
-                queEquip(user, data[i].item_number, 'unequip');
-            }
-        } else {
-            console.log(`[NFT] unequip: ${user} item #${data.item_number}`);
-            queEquip(user, data.item_number, 'unequip');
+        if (!user || !data) return;
+        const batch = asBatch(data);
+        console.log(`[NFT] unequip: ${user} (${batch.length} items)`);
+        for (const entry of batch) {
+            queEquip(user, entry.item_number, 'unequip');
         }
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_salvage') {
         const auths = Array.isArray(operation[1].required_auths) ? operation[1].required_auths : [];
-        if (auths[0]) {
-            var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
+        if (auths[0] && data) {
             console.log(`[NFT] salvage: ${auths[0]} item #${data.item_number}`);
             await salvageNFT(auths[0], data.item_number);
         }
@@ -138,17 +153,17 @@ async function handleOperation(operation, blockId, trxId, hash) {
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_combine') {
         const auths = Array.isArray(operation[1].required_auths) ? operation[1].required_auths : [];
-        if (auths[0]) {
-            var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
+        if (auths[0] && data && typeof data.type === 'string') {
             console.log(`[NFT] combine: ${auths[0]} (${data.type})`);
             queCombine(auths[0], data.type);
         }
     }
 
     if (operation[0] === 'custom_json' && operation[1].id == 'terracore_use_consumable') {
-        var data = JSON.parse(operation[1].json);
+        var data = parseJson(operation[1]);
         const user = extractUser(operation[1]);
-        if (!user) return;
+        if (!user || !data || typeof data.type !== 'string') return;
         console.log(`[NFT] use-consumable: ${user} (${data.type})`);
         queUse(user, data.type);
     }

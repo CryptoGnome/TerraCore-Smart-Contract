@@ -346,7 +346,7 @@ async function startColonyShift(username, planetSlug, shiftType, paidAmount, txI
             return null;
         }
         const planet = getPlanet(planetSlug);
-        const shiftDef = COLONY_SHIFTS[shiftType];
+        const shiftDef = Object.hasOwn(COLONY_SHIFTS, shiftType) ? COLONY_SHIFTS[shiftType] : null;
         if (!planet || !shiftDef) {
             console.warn(`[Colonies] startShift rejected: invalid planet=${planetSlug} type=${shiftType}`);
             return null;
@@ -520,7 +520,7 @@ async function upgradeColonyBuilding(username, planetSlug, buildingKey, paidAmou
             return null;
         }
         const planet = getPlanet(planetSlug);
-        const bDef = COLONY_BUILDINGS[buildingKey];
+        const bDef = Object.hasOwn(COLONY_BUILDINGS, buildingKey) ? COLONY_BUILDINGS[buildingKey] : null;
         if (!planet || !bDef) {
             console.warn(`[Colonies] upgrade rejected: invalid planet=${planetSlug} building=${buildingKey}`);
             return null;
@@ -669,7 +669,7 @@ async function fuseColonyCore(username, planetSlug, rawQty, paidAmount, txId, { 
  * Stage 2 — Craft a Colony Gear set piece for a chosen planet & slot.
  * Memo: terracore_colony_craft-<planet>-<slot>
  */
-async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { db: dbOverride, now = Date.now() } = {}) {
+async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { db: dbOverride, now = Date.now(), blockId } = {}) {
     const db = dbOverride || ctx.db;
     try {
         if (!(await isColonyBetaAllowed(db, username))) {
@@ -716,7 +716,8 @@ async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { d
             }
         }
 
-        const seed = `colony-craft:${txId || now}:${username}:${planet.slug}:${normSlot}:${craftedCount}`;
+        // blockId (the L1 block that carried the burn) is the part the player cannot choose in advance.
+        const seed = `colony-craft:${blockId ? blockId + ':' : ''}${txId || now}:${username}:${planet.slug}:${normSlot}:${craftedCount}`;
         const rng = seedrandom(seed);
         const rarityRoll = Math.floor(rng() * 100000);
         const rarity = rollItemRarity('common', rarityRoll);
@@ -808,7 +809,7 @@ async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { d
  * Stage 2 — Upgrade Colony Gear rarity (common→uncommon→rare→epic→legendary).
  * Memo: terracore_colony_rarity-<item_number>
  */
-async function upgradeColonyGearRarity(username, rawItemNumber, paidAmount, txId, { db: dbOverride, now = Date.now() } = {}) {
+async function upgradeColonyGearRarity(username, rawItemNumber, paidAmount, txId, { db: dbOverride, now = Date.now(), blockId } = {}) {
     const db = dbOverride || ctx.db;
     try {
         if (!(await isColonyBetaAllowed(db, username))) {
@@ -856,7 +857,7 @@ async function upgradeColonyGearRarity(username, rawItemNumber, paidAmount, txId
             }
         }
 
-        const rng = seedrandom(`colony-rarity:${txId || now}:${username}:${itemNumber}:${cost.toRarity}`);
+        const rng = seedrandom(`colony-rarity:${blockId ? blockId + ':' : ''}${txId || now}:${username}:${itemNumber}:${cost.toRarity}`);
         const newAttributes = upgradeColonyGearAttributes(item.attributes, item.rarity, cost.toRarity, item.level || 1, rng);
 
         const nextInvested = { ...(item.cores_invested || {}) };
