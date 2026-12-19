@@ -593,6 +593,53 @@ async function fetchEventsSince(lastEventId, { pageSize = 200, maxPages = 100, t
     return Array.from(seen.values()).sort((a, b) => a.event_id - b.event_id);
 }
 
+// ─── Event Verification Against Hive L1 ──────────────────────────────────────
+
+// HiveDEX events come from an indexer node. Before a payment event is acted on, it is matched to the
+// custom_json the player actually signed on Hive L1, so an indexer cannot invent a burn or transfer
+// (or change its account, amount or memo). `block` is the L1 block from getBlock(ev.block_num).
+// Returns { ok: true, blockId } or { ok: false, reason }.
+const EVENT_KIND_OPS = {
+    'token.burned': ['token.burn'],
+    'token.transferred': ['token.transfer', 'token.transfer_many'],
+    'token.staked': ['token.stake'],
+};
+
+function sameMemo(a, b) {
+    const norm = (m) => (m === undefined || m === null || m === '') ? '' : (typeof m === 'string' ? m : JSON.stringify(m));
+    return norm(a) === norm(b);
+}
+
+function matchEventToL1Op(ev, block) {
+    const fail = (reason) => ({ ok: false, reason });
+    const ops = EVENT_KIND_OPS[ev && ev.kind];
+    if (!ops) return fail(`unsupported kind ${ev && ev.kind}`);
+    if (!block || !Array.isArray(block.transaction_ids) || !block.block_id) return fail('block has no transactions');
+
+    const txIndex = block.transaction_ids.indexOf(ev.tx_id);
+    if (txIndex < 0) return fail('transaction not in block');
+    const op = block.transactions[txIndex].operations[ev.op_index];
+    if (!op || op[0] !== 'custom_json' || op[1].id !== HIVEDEX_ID) return fail('operation is not a hivedex custom_json');
+    if (!Array.isArray(op[1].required_auths) || !op[1].required_auths.includes(ev.actor)) return fail('not signed by actor');
+
+    let payload;
+    try { payload = JSON.parse(op[1].json); } catch { return fail('unreadable json'); }
+    if (!payload || typeof payload !== 'object' || !ops.includes(payload.op)) return fail(`op is ${payload && payload.op}`);
+
+    const d = ev.details || {};
+    if (payload.symbol !== d.symbol) return fail('symbol differs');
+    if (!sameMemo(payload.memo, d.memo)) return fail('memo differs');
+    if (payload.op === 'token.transfer_many') {
+        const hit = Array.isArray(payload.recipients) && payload.recipients.some(r => Array.isArray(r) && r[0] === d.to && String(r[1]) === String(d.amount));
+        if (!hit) return fail('recipient and amount not in batch');
+    } else {
+        if (String(payload.amount) !== String(d.amount)) return fail('amount differs');
+        if (ev.kind === 'token.transferred' && payload.to !== d.to) return fail('recipient differs');
+        if (ev.kind === 'token.staked' && (payload.to || ev.actor) !== (d.to || ev.actor)) return fail('stake recipient differs');
+    }
+    return { ok: true, blockId: block.block_id };
+}
+
 // ─── Hive L1 Broadcast Helpers (`custom_json` id="hivedex", Active Auth) ──────
 
 function broadcastOp({ hive, wif, account = 'terracore', payload }) {
@@ -937,6 +984,12 @@ function startHiveDexEventPoller({
     let lastEventId = null;
     let stopped = false;
     let timer = null;
+    // A failing event is retried on the next poll instead of being skipped. After MAX_EVENT_ATTEMPTS
+    // it is parked in `hivedex-failed-events` for an operator and the cursor moves on, so one bad
+    // event cannot hold up everyone else's. Errors marked `retryable` (the event could not be checked
+    // yet, e.g. Hive L1 unreachable) are never parked: nothing has been done with the event.
+    const MAX_EVENT_ATTEMPTS = 3;
+    let failing = { eventId: null, attempts: 0 };
 
     async function ensureCursor() {
         if (lastEventId !== null) return lastEventId;
@@ -981,6 +1034,16 @@ function startHiveDexEventPoller({
                     if (err && err.name === 'MongoTopologyClosedError') throw err;
                     if (onError) onError(err, ev);
                     else console.error(`[HiveDEX] Event handler error (event_id=${ev.event_id}):`, err);
+
+                    if (failing.eventId !== ev.event_id) failing = { eventId: ev.event_id, attempts: 0 };
+                    failing.attempts++;
+                    if ((err && err.retryable) || failing.attempts < MAX_EVENT_ATTEMPTS) break; // same event again next poll
+                    await db.collection('hivedex-failed-events').updateOne(
+                        { _id: ev.event_id },
+                        { $set: { event: ev, error: String((err && err.message) || err), attempts: failing.attempts, time: Date.now() } },
+                        { upsert: true }
+                    );
+                    if (onError) onError(new Error(`event ${ev.event_id} parked in hivedex-failed-events after ${failing.attempts} attempts`), ev);
                 }
 
                 lastEventId = ev.event_id;
@@ -1041,6 +1104,7 @@ module.exports = {
     getOpenOrders,
     getEvents,
     fetchEventsSince,
+    matchEventToL1Op,
     computeClaimLockFeeRaw,
     planOrderBookSweep,
     sweepOrderBook,

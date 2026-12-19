@@ -56,6 +56,12 @@ async function handleOperation(operation, blockId, trxId, hash) {
         // this covers everything that never reaches it (bad memo / wrong action).
         const refundStray = async (reason) => {
             if (REFUND_WHITELIST.includes(from)) return;
+            // Dust is kept: refunding it costs a broadcast each, which a flood of 0.001 transfers
+            // could use to hold up real payouts in the same queue.
+            if (!(parseFloat(amount) >= 0.01)) {
+                console.log(`[NFT] stray deposit from ${from} (${amount}) is under 0.010, not refunded: ${reason}`);
+                return;
+            }
             console.log(`[NFT] refund stray deposit from ${from} (${amount}): ${reason}`);
             await sendTransaction(from, amount, `Refund: ${reason}`);
         };

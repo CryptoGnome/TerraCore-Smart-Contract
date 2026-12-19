@@ -11,6 +11,7 @@ const {
     sweepOrderBook,
     burnToken,
     chunkTransferMany,
+    chunkIssueMany,
     issueManyToken,
     broadcastOp,
     createSellOrder,
@@ -26,6 +27,9 @@ const FLUX_LADDER_RUNGS = 15;            // 10-20 progressive rungs (smaller nea
 const FLUX_LADDER_MIN_MARKUP = 0.02;     // +2% closest rung
 const FLUX_LADDER_MAX_MARKUP = 0.50;     // +50% top rung
 const HIVEDEX_MAX_OPEN_ORDERS = 25;      // HiveDEX consensus cap per account per token
+const FLUX_MIN_SELL_PRICE_HIVE = 0.5;    // hard floor for the sell ladder (env FLUX_MIN_SELL_PRICE_HIVE overrides)
+// A broadcast that failed this way may still have reached the chain, so it must not be repeated blindly.
+const AMBIGUOUS_BROADCAST = /timed? ?out|ETIMEDOUT|ECONNRESET|socket hang up|\b50[234]\b|network|fetch failed/i;
 
 async function fetchWithTimeout(url, timeoutMs = 10000, options = {}) {
     const controller = new AbortController();
@@ -329,7 +333,10 @@ async function distributeRevenue() {
     });
 }
 
-async function manageFlux() {
+async function manageFlux({ db: dbOverride } = {}) {
+    // The burn happens at most once per cycle: a retry after a later error (a rejected sell order,
+    // say) must not burn again.
+    let burnDone = false;
     return await retryWithBackoff(async () => {
         const flux = await getBalance('terracore', 'FLUX');
         console.log('Current FLUX Balance: ' + flux);
@@ -337,12 +344,15 @@ async function manageFlux() {
         if (flux > 5) {
             const marketsData = await getMarkets();
             const fluxMarket = (marketsData.markets || []).find(m => m.symbol === 'FLUX');
-            const refPrice = await getTreasuryRefPrice('FLUX', fluxMarket, Math.max);
+            const marketRef = await getTreasuryRefPrice('FLUX', fluxMarket, Math.max);
 
-            if (!Number.isFinite(refPrice) || refPrice <= 0) {
+            if (!Number.isFinite(marketRef) || marketRef <= 0) {
                 console.log('[FLUX] No reference FLUX price on HiveDEX /v1/markets yet (Day 0) — deferring FLUX burn and sell orders');
                 return;
             }
+            // Never list under the floor, whatever the market signals say.
+            const rawFloor = Number(process.env.FLUX_MIN_SELL_PRICE_HIVE);
+            const refPrice = Math.max(marketRef, Number.isFinite(rawFloor) && rawFloor > 0 ? rawFloor : FLUX_MIN_SELL_PRICE_HIVE);
 
             const status = await getStatus();
             const currentBlock = status.synced_block || status.chain_lib;
@@ -351,23 +361,45 @@ async function manageFlux() {
             }
             const expiryBlock = currentBlock + FLUX_ORDER_EXPIRY_BLOCKS;
 
-            // Step 1: Burn 25% of NEW liquid FLUX FIRST (never double-burn re-laddered orders)
-            const burn = flux * 0.25;
-            await burnToken({
-                hive: ctx.hive,
-                wif: ctx.wif,
-                account: 'terracore',
-                symbol: 'FLUX',
-                amount: burn.toFixed(8),
-                memo: 'Burn $FLUX',
-                precision: 8,
-            });
-            console.log(`[FLUX] Burned ${burn.toFixed(8)} FLUX on HiveDEX`);
+            // Step 1: Burn 25% of newly received FLUX only. Receipts are recorded in `flux-inflows` by
+            // the event handler; FLUX returning from expired or cancelled sell orders has already had
+            // its burn and is simply listed again.
+            let burn = 0;
+            if (!burnDone) {
+                const inflows = (dbOverride || ctx.client.db('terracore')).collection('flux-inflows');
+                const fresh = await inflows.find({ taxed: false }).toArray();
+                const freshFlux = fresh.reduce((sum, d) => sum + parseFloat(fromRawAmount(d.raw, 8)), 0);
+                burn = Math.min(flux, freshFlux) * 0.25;
+                const ids = fresh.map(d => d._id);
+                // Marked before the broadcast, so a burn whose outcome is unknown is never repeated.
+                if (ids.length > 0) await inflows.updateMany({ _id: { $in: ids } }, { $set: { taxed: true, taxed_at: Date.now() } });
+                if (burn >= 0.00000001) {
+                    try {
+                        await burnToken({
+                            hive: ctx.hive,
+                            wif: ctx.wif,
+                            account: 'terracore',
+                            symbol: 'FLUX',
+                            amount: burn.toFixed(8),
+                            memo: 'Burn $FLUX',
+                            precision: 8,
+                        });
+                    } catch (err) {
+                        // Definitely not broadcast: put the receipts back so the burn happens next time.
+                        if (!AMBIGUOUS_BROADCAST.test(err.message || '')) {
+                            await inflows.updateMany({ _id: { $in: ids } }, { $set: { taxed: false } });
+                        }
+                        throw err;
+                    }
+                    console.log(`[FLUX] Burned ${burn.toFixed(8)} FLUX on HiveDEX (25% of ${freshFlux.toFixed(8)} newly received)`);
+                }
+                burnDone = true;
+            }
 
             // Step 2: Respect HiveDEX's 25 open-order cap per account/token.
             // If placing 15 new rungs would exceed 25 open orders, cancel existing non-claimed
             // @terracore FLUX orders, wait for LIB unlock, and re-ladder everything cleanly together.
-            let sellTotal = flux * 0.75;
+            let sellTotal = flux - burn;
             let openResp = await getOpenOrders('FLUX', 100);
             let ownOpen = (openResp.orders || []).filter(o => o.seller === 'terracore' && o.status === 'open');
             let availableSlots = HIVEDEX_MAX_OPEN_ORDERS - ownOpen.length;
@@ -405,7 +437,7 @@ async function manageFlux() {
                         0
                     );
                     const freshBalance = await getBalance('terracore', 'FLUX');
-                    sellTotal = Math.min(freshBalance, (flux * 0.75) + unlockedExpected);
+                    sellTotal = Math.min(freshBalance, (flux - burn) + unlockedExpected);
                 }
             }
 
@@ -739,30 +771,118 @@ async function getJackpotBlock() {
     }
 }
 
+// Weeks locked by this version carry payout_version 2: the payout is stored as a plan of batches
+// before anything is sent, so a week interrupted part-way is finished by a later cycle.
+const PAYOUT_VERSION = 2;
+
+// Sends the batches of a stored payout plan that have not been sent, then marks the week settled.
+// A batch is marked 'sending' before its broadcast. If the outcome is unknown (timeout) it stays
+// 'sending' and is never sent again automatically — the week is flagged needs_review instead.
+// Returns the settlement result, or null while batches remain.
+async function payColonyWeek(db, week, _issueManyToken) {
+    const weeksCol = db.collection('colony-weeks');
+    const plan = week.payout_plan;
+    let needsReview = false;
+
+    for (let i = 0; i < plan.chunks.length; i++) {
+        const chunk = plan.chunks[i];
+        if (chunk.status === 'sent') continue;
+        if (chunk.status === 'sending') { needsReview = true; continue; }
+
+        await weeksCol.updateOne({ _id: week._id }, { $set: { [`payout_plan.chunks.${i}.status`]: 'sending' } });
+        try {
+            const res = await _issueManyToken({
+                hive: ctx.hive,
+                wif: ctx.wif,
+                account: 'terracore',
+                symbol: 'SCRAP',
+                recipients: chunk.recipients,
+                isRaw: true,
+                memo: `colony_pool_${week._id}`,
+                delayMs: 0,
+            });
+            chunk.status = 'sent';
+            chunk.trx_id = res[0]?.result?.id || null;
+            await weeksCol.updateOne({ _id: week._id }, { $set: { [`payout_plan.chunks.${i}.status`]: 'sent', [`payout_plan.chunks.${i}.trx_id`]: chunk.trx_id } });
+        } catch (err) {
+            logError('LB_COLONY_POOL_FAIL', err, { fn: 'payColonyWeek', service: 'LB' });
+            if (AMBIGUOUS_BROADCAST.test(err.message || '')) {
+                chunk.status = 'sending';
+                needsReview = true;
+            } else {
+                await weeksCol.updateOne({ _id: week._id }, { $set: { [`payout_plan.chunks.${i}.status`]: 'pending' } });
+                break; // a definite rejection would repeat for the next batch too: try again next cycle
+            }
+        }
+        if (i < plan.chunks.length - 1) await sleep(3000);
+    }
+
+    if (needsReview && !week.needs_review) {
+        await weeksCol.updateOne({ _id: week._id }, { $set: { needs_review: true } });
+        logError('LB_COLONY_POOL_UNCERTAIN', new Error(`week ${week._id}: a payout batch has an unknown outcome and was not re-sent`), { fn: 'payColonyWeek', service: 'LB' });
+    }
+    if (!plan.chunks.every(c => c.status === 'sent')) return null;
+
+    const trxIds = plan.chunks.map(c => c.trx_id).filter(Boolean);
+    await weeksCol.updateOne(
+        { _id: week._id },
+        {
+            $set: {
+                status: 'settled',
+                pool_scrap: plan.pool_scrap,
+                jackpot_scrap: plan.jackpot_scrap,
+                share_pool_scrap: plan.share_pool_scrap,
+                jackpot_winner: plan.jackpot_winner,
+                jackpot_block_num: plan.jackpot_block_num,
+                jackpot_block_id: plan.jackpot_block_id,
+                payout_count: plan.payout_count,
+                payout_total: plan.payout_total,
+                payout_trx_ids: trxIds,
+                settled_at: Date.now(),
+            },
+        }
+    );
+    return { weekId: week._id, poolScrap: plan.pool_scrap, payoutTotal: plan.payout_total, payouts: plan.payout_count, jackpotWinner: plan.jackpot_winner, trxIds };
+}
+
 async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyToken = issueManyToken, _getJackpotBlock = getJackpotBlock } = {}) {
     try {
         const db = dbOverride || ctx.client.db('terracore');
         const weeksCol = db.collection('colony-weeks');
         const entriesCol = db.collection('colony-week-entries');
+        const settledResults = [];
+
+        // Finish weeks an earlier cycle locked but did not complete.
+        const unfinished = await weeksCol.find({ status: 'settling', payout_version: PAYOUT_VERSION }).toArray();
+        for (const week of unfinished) {
+            if (!week.payout_plan) {
+                // Stopped between the lock and the plan: nothing was sent, so it is settled again below.
+                await weeksCol.updateOne({ _id: week._id, status: 'settling', payout_plan: { $exists: false } }, { $set: { status: 'open' } });
+                continue;
+            }
+            const resumed = await payColonyWeek(db, week, _issueManyToken);
+            if (resumed) {
+                console.log(`[ColonyPool] Week ${week._id} settled after resuming: ${resumed.payoutTotal} SCRAP paid to ${resumed.payouts} players`);
+                settledResults.push(resumed);
+            }
+        }
 
         // Find any prior open week whose Sunday 00:00 UTC end time has passed
         const dueWeeks = await weeksCol.find({ status: 'open', week_end: { $lte: now } }).sort({ week_start: 1 }).toArray();
-        if (dueWeeks.length === 0) return [];
+        if (dueWeeks.length === 0) return settledResults;
 
         // Read before any week is locked, so a failed lookup just means "settle next cycle".
         const jackpotBlock = await _getJackpotBlock();
         if (!jackpotBlock) {
             console.warn('[ColonyPool] Could not read an L1 block for the jackpot seed — settling next cycle');
-            return [];
+            return settledResults;
         }
-
-        const settledResults = [];
 
         for (const week of dueWeeks) {
             // Atomically claim week so concurrent restarts can never double-pay
             const lock = await weeksCol.findOneAndUpdate(
                 { _id: week._id, status: 'open' },
-                { $set: { status: 'settling', settling_started_at: now } }
+                { $set: { status: 'settling', settling_started_at: now, payout_version: PAYOUT_VERSION } }
             );
             const lockedDoc = lock && (lock.value !== undefined ? lock.value : lock);
             if (!lockedDoc) continue;
@@ -870,38 +990,27 @@ async function settleColonyWeek({ db: dbOverride, now = Date.now(), _issueManyTo
                 throw new Error(`[ColonyPool] Refusing payout: payoutTotal (${payoutTotal}) > poolScrap (${poolScrap})`);
             }
 
-            let trxIds = [];
-            if (recipients.length > 0) {
-                const res = await _issueManyToken({
-                    hive: ctx.hive,
-                    wif: ctx.wif,
-                    account: 'terracore',
-                    symbol: 'SCRAP',
-                    recipients,
-                    memo: `colony_pool_${week._id}`,
-                    delayMs: 3000,
-                });
-                trxIds = res.map(r => r?.result?.id || null).filter(Boolean);
-            }
+            // Store the whole payout as a plan of batches before sending anything.
+            const payoutPlan = {
+                pool_scrap: poolScrap,
+                jackpot_scrap: jackpotScrap,
+                share_pool_scrap: sharePoolScrap,
+                jackpot_winner: jackpotWinner,
+                jackpot_block_num: jackpotBlock.num,
+                jackpot_block_id: jackpotBlock.id,
+                payout_count: recipients.length,
+                payout_total: payoutTotal,
+                chunks: chunkIssueMany({ symbol: 'SCRAP', recipients, memo: `colony_pool_${week._id}` })
+                    .map(payload => ({ recipients: payload.recipients, status: 'pending', trx_id: null })),
+            };
+            await weeksCol.updateOne({ _id: week._id }, { $set: { payout_plan: payoutPlan } });
 
-            await weeksCol.updateOne(
-                { _id: week._id },
-                {
-                    $set: {
-                        status: 'settled',
-                        pool_scrap: poolScrap,
-                        jackpot_scrap: jackpotScrap,
-                        share_pool_scrap: sharePoolScrap,
-                        jackpot_winner: jackpotWinner,
-                        jackpot_block_num: jackpotBlock.num,
-                        jackpot_block_id: jackpotBlock.id,
-                        payout_count: recipients.length,
-                        payout_total: payoutTotal,
-                        payout_trx_ids: trxIds,
-                        settled_at: Date.now(),
-                    },
-                }
-            );
+            const paid = await payColonyWeek(db, { ...week, payout_plan: payoutPlan }, _issueManyToken);
+            if (!paid) {
+                console.warn(`[ColonyPool] Week ${week._id} payout not finished — it resumes next cycle`);
+                continue;
+            }
+            const trxIds = paid.trxIds;
 
             // Announce weekly pool & jackpot winner in Discord (best-effort)
             const hookUrl = process.env.SC_DISCORD_WEBHOOK_3 || process.env.SC_DISCORD_WEBHOOK;

@@ -15,25 +15,29 @@ const {
 } = require('./colonies');
 const { webhook } = require('./webhooks');
 const { logError } = require('../../../shared/error-logger');
-const { fromRawAmount, toRawAmount } = require('../../../shared/hivedex');
-const { refundFlux } = require('./refunds');
+const { fromRawAmount, toRawAmount, matchEventToL1Op } = require('../../../shared/hivedex');
+const { refundFlux, refundScrap } = require('./refunds');
 const { sleep } = require('../../../shared/retry');
 const { createSeed } = require('../../../shared/rng');
 
-// The id of the L1 block that carried an event. Random outcomes are seeded with it because it is the
-// one input the player cannot know when signing: memo text and transaction id are both chosen (or
-// grindable) by the signer, so a seed built only from those lets them pick a winning roll in advance.
-async function getL1BlockId(blockNum) {
+// Fetches the L1 block that carried an event and checks the event against the operation the player
+// signed there (see matchEventToL1Op). Also yields the block id: random outcomes are seeded with it
+// because it is the one input the player cannot know when signing — memo text and transaction id are
+// both chosen (or grindable) by the signer.
+// If the block cannot be read the error is thrown marked `retryable`, so the poller keeps the event
+// and tries again instead of acting on (or dropping) something it could not check.
+async function verifyOnL1(ev) {
+    let lastErr = null;
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
-            const block = await ctx.hive.api.getBlockAsync(blockNum);
-            if (block && block.block_id) return block.block_id;
+            const block = await ctx.hive.api.getBlockAsync(ev.block_num);
+            if (block && block.block_id) return matchEventToL1Op(ev, block);
         } catch (err) {
-            console.warn(`[HiveDEX] block ${blockNum} lookup failed (attempt ${attempt + 1}): ${err.message}`);
+            lastErr = err;
         }
         await sleep(1000);
     }
-    return null;
+    throw Object.assign(new Error(`could not read L1 block ${ev.block_num} to check event ${ev.event_id}: ${lastErr ? lastErr.message : 'empty block'}`), { retryable: true });
 }
 
 async function handleHiveDexEvent(ev) {
@@ -47,6 +51,19 @@ async function handleHiveDexEvent(ev) {
     const from = ev.actor;
     const dedupId = `${ev.tx_id}-${ev.op_index}`;
     const quantity = fromRawAmount(details.amount, 8);
+
+    const actedOn = ev.kind === 'token.burned'
+        || (ev.kind === 'token.transferred' && symbol === 'FLUX' && details.to === 'terracore')
+        || (ev.kind === 'token.staked' && symbol === 'SCRAP');
+    if (!actedOn) return;
+    const l1 = await verifyOnL1(ev);
+    if (!l1.ok) {
+        logError('HE_EVENT_NOT_ON_L1', new Error(`event ${ev.event_id} (${ev.kind} ${quantity} ${symbol} by ${from}, tx ${dedupId}) ignored: ${l1.reason}`), { fn: 'handleHiveDexEvent', username: from, service: 'HE' });
+        return;
+    }
+    const blockId = l1.blockId;
+    // A burn that bought nothing is handed back (once per tx + op, see refunds.js).
+    const refundRejected = (what) => refundScrap(from, details.amount, `${what} was not accepted`, dedupId);
 
     // SCRAP burned → stat upgrades, crate buys, or quest starts
     if (ev.kind === 'token.burned' && symbol === 'SCRAP') {
@@ -74,6 +91,7 @@ async function handleHiveDexEvent(ev) {
             console.log(`[HiveDEX] quest-start: ${from} type=${questType} tier=${tier} (${quantity} SCRAP)`);
             startQuest(from, questType, tier, quantity)
                 .then(result => {
+                    if (result === 'rejected') return refundRejected('Quest start');
                     if (!result) console.warn(`[HiveDEX] quest-start failed for ${from}`);
                 })
                 .catch(err => logError('HE_QUEST_START_FAIL', err, { fn: 'startQuest', username: from, service: 'HE' }));
@@ -85,7 +103,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await foundColony(from, planetSlug, quantity, ev.tx_id);
+            if (await foundColony(from, planetSlug, quantity, ev.tx_id) === null) await refundRejected('Colony founding');
         } else if (event == 'terracore_colony_shift') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -97,7 +115,7 @@ async function handleHiveDexEvent(ev) {
             }
             await storeHash(hashStore, from, quantity, dedupKey);
             // Await synchronously so a bundled op_index+1 Reactor FLUX burn sees active_shift immediately.
-            await startColonyShift(from, planetSlug, shiftType, quantity, ev.tx_id);
+            if (await startColonyShift(from, planetSlug, shiftType, quantity, ev.tx_id) === null) await refundRejected('Colony shift');
         } else if (event == 'terracore_colony_upgrade') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -108,7 +126,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await upgradeColonyBuilding(from, planetSlug, buildingKey, quantity, ev.tx_id);
+            if (await upgradeColonyBuilding(from, planetSlug, buildingKey, quantity, ev.tx_id) === null) await refundRejected('Colony upgrade');
         } else if (event == 'terracore_colony_fuse') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -119,7 +137,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await fuseColonyCore(from, planetSlug, qty, quantity, ev.tx_id);
+            if (await fuseColonyCore(from, planetSlug, qty, quantity, ev.tx_id) === null) await refundRejected('Core fusion');
         } else if (event == 'terracore_colony_craft') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -130,11 +148,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            // SCRAP is already burned and can't be refunded here, so if the block can't be read the
-            // craft still runs on the old seed rather than taking the payment for nothing.
-            const blockId = await getL1BlockId(ev.block_num);
-            if (!blockId) logError('HE_SEED_BLOCK_MISSING', new Error(`no block id for ${ev.block_num}`), { fn: 'craftColonyGear', username: from, service: 'HE' });
-            await craftColonyGear(from, planetSlug, slot, quantity, ev.tx_id, { blockId });
+            if (await craftColonyGear(from, planetSlug, slot, quantity, ev.tx_id, { blockId }) === null) await refundRejected('Gear craft');
         } else if (event == 'terracore_colony_rarity') {
             const memoParts = hashStore.split('-');
             const itemNumber = parseInt(memoParts[1], 10);
@@ -144,9 +158,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            const blockId = await getL1BlockId(ev.block_num);
-            if (!blockId) logError('HE_SEED_BLOCK_MISSING', new Error(`no block id for ${ev.block_num}`), { fn: 'upgradeColonyGearRarity', username: from, service: 'HE' });
-            await upgradeColonyGearRarity(from, itemNumber, quantity, ev.tx_id, { blockId });
+            if (await upgradeColonyGearRarity(from, itemNumber, quantity, ev.tx_id, { blockId }) === null) await refundRejected('Rarity upgrade');
         } else if (event == 'terracore_colony_brew') {
             const memoParts = hashStore.split('-');
             const planetSlug = memoParts[1];
@@ -156,7 +168,7 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(hashStore, from, quantity, dedupKey);
-            await brewColonyPotion(from, planetSlug, quantity, ev.tx_id);
+            if (await brewColonyPotion(from, planetSlug, quantity, ev.tx_id) === null) await refundRejected('Potion brew');
         } else {
             console.log('[HiveDEX] Unknown SCRAP burn event: ' + event);
         }
@@ -176,7 +188,9 @@ async function handleHiveDexEvent(ev) {
                 return;
             }
             await storeHash(rawMemo, from, parseFloat(quantity), dedupKey);
-            await attachReactorBoost(from, planetSlug, quantity, ev.tx_id);
+            if (await attachReactorBoost(from, planetSlug, quantity, ev.tx_id) === null) {
+                await refundFlux(from, details.amount, 'Reactor boost was not accepted', dedupKey);
+            }
             return;
         }
 
@@ -225,15 +239,6 @@ async function handleHiveDexEvent(ev) {
                     return;
                 }
 
-                // The roll is seeded with the block id. Without it there is no fair roll, so the FLUX
-                // goes back (stored with amount 0, like the other refunds above).
-                const blockId = await getL1BlockId(ev.block_num);
-                if (!blockId) {
-                    await storeHash(hash, from, 0, dedupKey);
-                    await refundFlux(from, details.amount, 'Could not read the block for this fight, please try again', dedupKey);
-                    return;
-                }
-
                 // Store key before fight to prevent replay
                 await storeHash(hash, from, qtyNum, dedupKey);
                 const excessRaw = BigInt(details.amount) - BigInt(toRawAmount(expectedFlux, 8));
@@ -258,6 +263,13 @@ async function handleHiveDexEvent(ev) {
 
     // FLUX sent to terracore → item forge
     if (ev.kind === 'token.transferred' && symbol === 'FLUX' && details.to === 'terracore') {
+        // Every FLUX received is recorded once; manageFlux burns 25% of what is recorded here and
+        // nothing else, so FLUX returning from expired sell orders is never burned a second time.
+        await ctx.db.collection('flux-inflows').updateOne(
+            { _id: dedupId },
+            { $setOnInsert: { from, raw: String(details.amount), taxed: false, time: Date.now() } },
+            { upsert: true }
+        );
         const hashStore = typeof details.memo === 'string' ? details.memo : '';
         if (hashStore.split('-')[0] == 'terracore_forge') {
             console.log(`[HiveDEX] forge: ${from} (${quantity} FLUX)`);

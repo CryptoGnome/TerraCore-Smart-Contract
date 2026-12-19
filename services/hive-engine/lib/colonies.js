@@ -334,7 +334,7 @@ async function foundColony(username, planetSlug, paidAmount, txId, { db: dbOverr
         return doc;
     } catch (err) {
         logError('HE_COLONY_FOUND_FAIL', err, { fn: 'foundColony', username, planetSlug, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -430,7 +430,7 @@ async function startColonyShift(username, planetSlug, shiftType, paidAmount, txI
         return activeShift;
     } catch (err) {
         logError('HE_COLONY_SHIFT_FAIL', err, { fn: 'startColonyShift', username, planetSlug, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -508,7 +508,7 @@ async function attachReactorBoost(username, planetSlug, paidFlux, txId, { db: db
         return { shift_id: shift.shift_id, reactor_level: reactorLevel, bonus, flux_burned: paid };
     } catch (err) {
         logError('HE_COLONY_REACTOR_FAIL', err, { fn: 'attachReactorBoost', username, planetSlug, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -592,7 +592,7 @@ async function upgradeColonyBuilding(username, planetSlug, buildingKey, paidAmou
         return { planet: planet.slug, building: buildingKey, level: nextLevel };
     } catch (err) {
         logError('HE_COLONY_UPGRADE_FAIL', err, { fn: 'upgradeColonyBuilding', username, planetSlug, buildingKey, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -661,7 +661,7 @@ async function fuseColonyCore(username, planetSlug, rawQty, paidAmount, txId, { 
         return { core_type: planet.coreType, qty, shards_spent: requiredShards };
     } catch (err) {
         logError('HE_COLONY_FUSE_FAIL', err, { fn: 'fuseColonyCore', username, planetSlug, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -801,7 +801,7 @@ async function craftColonyGear(username, planetSlug, slot, paidAmount, txId, { d
         return itemDoc;
     } catch (err) {
         logError('HE_COLONY_CRAFT_FAIL', err, { fn: 'craftColonyGear', username, planetSlug, slot, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -924,7 +924,7 @@ async function upgradeColonyGearRarity(username, rawItemNumber, paidAmount, txId
         return { item_number: itemNumber, from_rarity: cost.fromRarity, to_rarity: cost.toRarity, attributes: newAttributes };
     } catch (err) {
         logError('HE_COLONY_RARITY_FAIL', err, { fn: 'upgradeColonyGearRarity', username, rawItemNumber, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 
@@ -1028,7 +1028,7 @@ async function brewColonyPotion(username, planetSlug, paidAmount, txId, { db: db
         return { potion_type: cost.potionType, potion_name: cost.potionName, shards_spent: cost.shards };
     } catch (err) {
         logError('HE_COLONY_BREW_FAIL', err, { fn: 'brewColonyPotion', username, planetSlug, service: 'HE' });
-        return null;
+        return false; // not a rejection: state may be half-written, so the caller must not refund
     }
 }
 

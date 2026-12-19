@@ -6,7 +6,7 @@ async function engineering(username, quantity) {
     try {
         let collection = ctx.db.collection('players');
         let user = await collection.findOne({ username: username });
-        if (!user) return true;
+        if (!user) return 'rejected';
 
         let cost = Math.pow(user.engineering, 2);
         let newEngineer = user.engineering + 1;
@@ -21,7 +21,7 @@ async function engineering(username, quantity) {
                     return true;
                 }
             } else {
-                return true;
+                return 'rejected';
             }
             await new Promise(resolve => setTimeout(resolve, delay));
             delay *= 2.5;
@@ -41,7 +41,7 @@ async function defense(username, quantity) {
     try {
         let collection = ctx.db.collection('players');
         let user = await collection.findOne({ username: username });
-        if (!user) return true;
+        if (!user) return 'rejected';
 
         let cost = Math.pow(user.defense / 10, 2);
         let newDefense = user.defense + 10;
@@ -56,7 +56,7 @@ async function defense(username, quantity) {
                     return true;
                 }
             } else {
-                return true;
+                return 'rejected';
             }
             await new Promise(resolve => setTimeout(resolve, delay));
             delay *= 2.5;
@@ -76,7 +76,7 @@ async function damage(username, quantity) {
     try {
         let collection = ctx.db.collection('players');
         let user = await collection.findOne({ username: username });
-        if (!user) return true;
+        if (!user) return 'rejected';
 
         let cost = Math.pow(user.damage / 10, 2);
         let newDamage = user.damage + 10;
@@ -91,7 +91,7 @@ async function damage(username, quantity) {
                     return true;
                 }
             } else {
-                return true;
+                return 'rejected';
             }
             await new Promise(resolve => setTimeout(resolve, delay));
             delay *= 2.5;
@@ -111,7 +111,7 @@ async function contribute(username, quantity) {
     try {
         let collection = ctx.db.collection('players');
         let user = await collection.findOne({ username: username });
-        if (!user) return true;
+        if (!user) return 'rejected';
 
         let qty = parseFloat(quantity);
         if (!Number.isFinite(qty) || qty <= 0) {

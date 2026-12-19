@@ -138,9 +138,15 @@ function startHiveDexStream(db) {
         onHeartbeat: () => {
             consecutiveErrors = 0;
             globalCtx.lastHEEvent = Date.now();
+            globalCtx.lastHEPoll = Date.now();
         },
         onError: (err, ev) => {
             consecutiveErrors++;
+            // The poller is alive even when HiveDEX is not answering: only a poller that has gone
+            // silent altogether is restarted (see the heartbeat below).
+            globalCtx.lastHEPoll = Date.now();
+            // Every error early on, then every 100th, so a long outage doesn't flood the error channel.
+            if (consecutiveErrors > 5 && consecutiveErrors % 100 !== 0) return;
             logError(
                 'SYS_HE_STREAM_STALE',
                 err,
@@ -189,6 +195,11 @@ async function main() {
         .createIndex({ trxId: 1 }, { partialFilterExpression: { trxId: { $exists: true } } })
         .then(() => console.log('✓ hashes.trxId index ensured'))
         .catch((err) => console.warn('hashes.trxId index build skipped:', err.message));
+    // One refund per tx + op even if the same event is handled twice at the same moment.
+    for (const name of ['flux-refunds', 'scrap-refunds']) {
+        db.collection(name).createIndex({ dedupKey: 1 }, { unique: true })
+            .catch((err) => console.warn(`${name}.dedupKey index build skipped:`, err.message));
+    }
 
     console.log('-------------------------------------------------------');
     console.log('TerraCore unified process starting...');
@@ -253,16 +264,18 @@ async function main() {
 
 main().catch(err => { logError('SYS_STARTUP_FAIL', err, { fn: 'main', service: 'SYS' }, 'FATAL'); process.exit(1); });
 
-// Unified heartbeat — restart if either stream is silent > 30s
+// Unified heartbeat — restart if the L1 stream is silent > 30s, or the HiveDEX poller itself has
+// stopped running for > 2 min. A HiveDEX outage alone is not a reason to restart: the poller keeps
+// retrying and resumes from its saved cursor, while a restart would skip L1 blocks.
 setInterval(function () {
     const l1Age = Date.now() - globalCtx.lastL1Event;
-    const heAge = Date.now() - globalCtx.lastHEEvent;
+    const heAge = Date.now() - globalCtx.lastHEPoll;
     if (l1Age > 30000) {
         logError('SYS_L1_STREAM_STALE', new Error(`L1 stream silent for ${l1Age}ms`), { fn: 'heartbeat', service: 'SYS' }, 'FATAL');
         process.exit(1);
     }
-    if (heAge > 30000) {
-        logError('SYS_HE_STREAM_STALE', new Error(`HE stream silent for ${heAge}ms`), { fn: 'heartbeat', service: 'SYS' }, 'FATAL');
+    if (heAge > 120000) {
+        logError('SYS_HE_STREAM_STALE', new Error(`HiveDEX poller silent for ${heAge}ms`), { fn: 'heartbeat', service: 'SYS' }, 'FATAL');
         process.exit(1);
     }
 }, 3000);

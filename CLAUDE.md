@@ -38,7 +38,7 @@ pm2 start ecosystem.config.js
 git pull && pnpm install && pm2 restart tc-terracore && pm2 logs tc-terracore
 ```
 
-No test suite is configured.
+Failure-case checks: `node tests/audit-fixes.check.js` (needs the throwaway MongoDB named at the top of that file). `node scripts/test-colonies.js` covers Colonies.
 
 ## Environment Variables (`.env`)
 
@@ -131,6 +131,20 @@ Each service has its own `context.js` (db, client, wif, webhooks). The unified `
 | `item-count` | Global NFT mint counter |
 | `crates` | Unopened crates held by players |
 | `nft-mints` | NFT mint audit log |
+
+## Operator review queues
+
+Nothing here is retried automatically; each needs a person to look (added 2026-12-18):
+
+- `hivedex-failed-events`: a token event whose handler failed three times. The cursor moved on. Fix the cause, then
+  replay that event id with `scripts/replay-hivedex-events.js`.
+- `scrap-refunds` / `flux-refunds` with `status: 'failed'` (broadcast failed) or `'held'` (account passed 20 refunds
+  in 24 hours). `'sent'` and `'pending'` rows need nothing.
+- `colony-weeks` with `needs_review: true`: a payout batch timed out, so it is unknown whether it reached the chain.
+  Check HiveDEX for `colony_pool_<week>` issues to the batch's recipients, then set that batch's status in
+  `payout_plan.chunks` to `sent` or `pending`; the next cycle finishes the week.
+- Error code `HE_EVENT_NOT_ON_L1`: a HiveDEX node reported an event that does not match the signed Hive operation.
+  Nothing was granted. More than an isolated case means a node is lying or broken.
 
 ## Blockchain Integration
 

@@ -1,4 +1,4 @@
-/* Failure cases for the 2026-12-18 audit fixes (smart contract).
+/* Failure cases for the 2026-12-18 audit fixes (smart contract), both rounds.
  * Usage: node tests/audit-fixes.check.js [checkout path] [mongo url]
  * Needs a throwaway MongoDB: podman run -d --rm --name tc-audit-sc-mongo -p 127.0.0.1:27517:27017 docker.io/library/mongo:7
  * It wipes the database tc_audit_sc_check on that server. Never point it at a real database.
@@ -36,7 +36,7 @@ hd.getBalance = async () => stub.fluxBalance;
 hd.getStatus = async () => ({ synced_block: 1000, chain_lib: 1000 });
 hd.getOpenOrders = async () => ({ orders: [] });
 hd.burnToken = async (a) => { stub.burns.push(a); return { id: 'burn' }; };
-hd.createSellOrder = async (a) => { stub.sellOrders.push(a); return { id: 'sell' }; };
+hd.createSellOrder = async (a) => { if (stub.sellImpl) await stub.sellImpl(a); stub.sellOrders.push(a); return { id: 'sell' }; };
 hd.cancelSellOrder = async () => ({ id: 'cancel' });
 const retry = R('shared/retry');
 const realSleep = retry.sleep;
@@ -44,9 +44,9 @@ retry.sleep = async () => {};
 
 const hook = { send: async () => {} };
 const hiveStub = {
-    blockId: 'blk-default', hiveBalance: '0.000 HIVE', transfers: [],
+    blockId: 'blk-default', hiveBalance: '0.000 HIVE', transfers: [], chain: new Map(),
     api: {
-        getBlockAsync: async () => ({ block_id: hiveStub.blockId, transactions: [] }),
+        getBlockAsync: async (n) => hiveStub.chain.get(n) || { block_id: hiveStub.blockId, transactions: [], transaction_ids: [] },
         getAccountsAsync: async () => [{ balance: hiveStub.hiveBalance }],
         getDynamicGlobalPropertiesAsync: async () => ({ head_block_number: 1000, last_irreversible_block_num: 990 }),
     },
@@ -71,8 +71,28 @@ async function reset() {
     await wipe();
     stub.issueCalls = []; stub.issueImpl = async () => ({ id: 'stub-tx' });
     stub.markets = []; stub.oracle = {}; stub.sweepCalls = []; stub.sellOrders = []; stub.burns = []; stub.fluxBalance = 0;
-    hiveStub.transfers = []; hiveStub.blockId = 'blk-default'; hiveStub.hiveBalance = '0.000 HIVE';
+    hiveStub.transfers = []; hiveStub.blockId = 'blk-default'; hiveStub.hiveBalance = '0.000 HIVE'; hiveStub.chain = new Map();
+    stub.issueManyCalls = []; stub.issueManyImpl = null; stub.sellImpl = null;
 }
+// Puts the Hive L1 operation an event claims to come from on the stub chain and returns the event.
+// `l1` overrides what was really signed (payload fields, signer), to model an indexer that lies.
+let evSeq = 0;
+function onChain(ev, l1 = {}) {
+    ev = { tx_id: 'tx' + (++evSeq), op_index: 0, block_num: 5000 + evSeq, event_id: evSeq, ...ev };
+    const d = ev.details;
+    const op = { 'token.burned': 'token.burn', 'token.transferred': 'token.transfer', 'token.staked': 'token.stake' }[ev.kind];
+    const payload = { op, symbol: d.symbol, amount: d.amount, ...(d.memo !== undefined ? { memo: d.memo } : {}), ...(d.to ? { to: d.to } : {}), ...(l1.payload || {}) };
+    const block = hiveStub.chain.get(ev.block_num) || { block_id: hiveStub.blockId, transaction_ids: [], transactions: [] };
+    const operations = [];
+    operations[ev.op_index] = cj('hivedex', payload, l1.signer || ev.actor);
+    for (let i = 0; i < ev.op_index; i++) operations[i] = ['vote', {}];
+    block.transaction_ids.push(ev.tx_id); block.transactions.push({ operations });
+    hiveStub.chain.set(ev.block_num, block);
+    return ev;
+}
+const scrapBurn = (actor, scrap, memo, o = {}) => ({ kind: 'token.burned', actor, details: { symbol: 'SCRAP', amount: String(BigInt(Math.round(scrap * 1e8))), memo }, ...o });
+const fluxBurn = (actor, flux, memo, o = {}) => ({ kind: 'token.burned', actor, details: { symbol: 'FLUX', amount: String(BigInt(Math.round(flux * 1e8))), memo }, ...o });
+const refundsTo = (user, symbol) => stub.issueCalls.filter(x => x.to === user && x.symbol === symbol);
 async function t(id, must, fn) {
     await reset();
     if (process.env.ONLY && !id.startsWith(process.env.ONLY)) return;
@@ -348,8 +368,8 @@ async function main() {
         const blocks = ['blkA', 'blkB', 'blkC', 'blkA'];
         for (let i = 0; i < users.length; i++) {
             hiveStub.blockId = blocks[i];
-            await he({ kind: 'token.burned', actor: users[i], tx_id: 'samehash', op_index: i, block_num: 100 + i, event_id: i,
-                details: { symbol: 'FLUX', amount: '100000000', memo: JSON.stringify({ hash: 'terracore_boss_fight-fixed', planet: 'Terracore' }) } });
+            await he(onChain({ kind: 'token.burned', actor: users[i], tx_id: 'samehash', op_index: i, block_num: 100 + i, event_id: i,
+                details: { symbol: 'FLUX', amount: '100000000', memo: JSON.stringify({ hash: 'terracore_boss_fight-fixed', planet: 'Terracore' }) } }));
             await wait(250);
         }
         const logs = await c('boss-log').find({}).toArray();
@@ -358,17 +378,22 @@ async function main() {
         assert.ok(new Set([roll('u1'), roll('u2'), roll('u3')]).size > 1, 'roll ignores the block id: ' + roll('u1'));
         assert.strictEqual(roll('u1'), roll('u4'), 'same block + tx + memo must reproduce the same roll');
     });
-    await t('H3-boss-no-block', 'if the block cannot be read the FLUX is refunded and no fight runs', async () => {
+    await t('H3-boss-no-block', 'if the block cannot be read nothing runs and the event is left for a retry', async () => {
         await c('players').insertOne(player('u1', { boss_data: [{ name: 'Terracore', level: 1 }] }));
         const orig = hiveStub.api.getBlockAsync;
         hiveStub.api.getBlockAsync = async () => { throw new Error('node down'); };
+        const ev = onChain(fluxBurn('u1', 1, JSON.stringify({ hash: 'terracore_boss_fight-z', planet: 'Terracore' })));
+        let threw = false;
         try {
-            await he({ kind: 'token.burned', actor: 'u1', tx_id: 'tx9', op_index: 0, block_num: 100, event_id: 1,
-                details: { symbol: 'FLUX', amount: '100000000', memo: JSON.stringify({ hash: 'terracore_boss_fight-z', planet: 'Terracore' }) } });
+            await he(ev).catch(() => { threw = true; });
             await wait(250);
         } finally { hiveStub.api.getBlockAsync = orig; }
         assert.strictEqual(await c('boss-log').countDocuments({}), 0, 'fight ran without a block id');
-        assert.strictEqual(await c('flux-refunds').countDocuments({ username: 'u1' }), 1, 'no refund');
+        assert.ok(threw, 'handler did not signal a retry');
+        assert.strictEqual(await c('hashes').countDocuments({}), 0, 'event was marked as handled, so a retry would skip it');
+        assert.strictEqual(await c('flux-refunds').countDocuments({}), 0, 'refunded although the event was never checked');
+        await he(ev); await wait(300);
+        assert.strictEqual(await c('boss-log').countDocuments({}), 1, 'the retry did not run the fight');
     });
 
     // ───────── M2: weekly jackpot draw ─────────
@@ -466,6 +491,250 @@ async function main() {
         stub.fluxBalance = 100; stub.markets = [{ symbol: 'FLUX', last_price_hive: null, best_ask_hive: 0.0001 }];
         await cycle.manageFlux();
         assert.strictEqual(stub.sellOrders.length + stub.burns.length, 0);
+    });
+
+
+    // ═════════ Round 2 (2026-12-18, evening) ═════════
+    const heQueue = R('services/hive-engine/lib/queue');
+    const drainHe = async () => { await wait(300); await heQueue.sendTransactions(); await wait(200); };
+
+    // ───────── H9: a HiveDEX event must match what was signed on Hive L1 ─────────
+    await t('H9-honest', 'a burn that is on L1 exactly as reported is processed', async () => {
+        await c('players').insertOne(player('alice', { engineering: 3 }));
+        await he(onChain(scrapBurn('alice', 9, 'terracore_engineering-a1'))); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'alice' })).engineering, 4);
+    });
+    await t('H9-forged-burn', 'an event with no matching L1 operation grants nothing', async () => {
+        await c('players').insertOne(player('mallory', { engineering: 3 }));
+        await he(scrapBurn('mallory', 9, 'terracore_engineering-f1', { tx_id: 'nope', op_index: 0, block_num: 7000, event_id: 1 })); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'mallory' })).engineering, 3, 'upgrade granted');
+        assert.strictEqual(stub.issueCalls.length, 0, 'tokens issued');
+    });
+    await t('H9-forged-amount', 'an event reporting more than was burned on L1 grants nothing', async () => {
+        await c('players').insertOne(player('mallory', { engineering: 3 }));
+        await he(onChain(scrapBurn('mallory', 9, 'terracore_engineering-f2'), { payload: { amount: '1' } })); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'mallory' })).engineering, 3);
+    });
+    await t('H9-forged-actor', 'an event naming an account that did not sign the L1 operation grants nothing', async () => {
+        await c('players').insertOne(player('victim', { engineering: 3 }));
+        await he(onChain(scrapBurn('victim', 9, 'terracore_engineering-f3'), { signer: 'mallory' })); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'victim' })).engineering, 3);
+    });
+    await t('H9-forged-memo', 'an event whose memo differs from the L1 operation grants nothing', async () => {
+        await c('players').insertOne(player('mallory', { engineering: 3 }));
+        await he(onChain(scrapBurn('mallory', 9, 'terracore_engineering-f4'), { payload: { memo: 'hello' } })); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'mallory' })).engineering, 3);
+    });
+    await t('H9-forged-refund', 'a forged FLUX burn cannot be turned into a FLUX refund', async () => {
+        await c('players').insertOne(player('mallory'));
+        await he(fluxBurn('mallory', 500, JSON.stringify({ hash: 'terracore_boss_fight-f5', planet: 'NoSuchPlanet' }), { tx_id: 'nope2', op_index: 0, block_num: 7001, event_id: 2 }));
+        await wait(300);
+        assert.strictEqual(stub.issueCalls.length, 0, 'FLUX issued for a burn that never happened');
+    });
+
+    // ───────── M19: a failing event is retried, then parked, never silently dropped ─────────
+    const pollerCase = async (onEvent) => {
+        const realFetch = global.fetch;
+        const events = [1, 2].map(id => ({ event_id: id, kind: 'token.burned', block_num: 10 + id, tx_id: 't' + id, op_index: 0, actor: 'a', details: {} }));
+        global.fetch = async () => ({ ok: true, json: async () => ({ ok: true, events: [...events].reverse() }) });
+        await c('cursors').insertOne({ _id: 'hivedex_events', lastEventId: 0 });
+        const errors = [];
+        const poller = hd.startHiveDexEventPoller({ db, pollMs: 20, onEvent, onError: (e, ev) => errors.push(ev && ev.event_id) });
+        await wait(1500); poller.stop(); await wait(100);
+        global.fetch = realFetch;
+        return { cursor: (await c('cursors').findOne({ _id: 'hivedex_events' })).lastEventId, errors };
+    };
+    await t('M19-retry', 'an event whose handler fails once is run again before the cursor moves on', async () => {
+        const seen = [];
+        const r = await pollerCase(async (ev) => { seen.push(ev.event_id); if (ev.event_id === 1 && seen.filter(x => x === 1).length === 1) throw new Error('temporary'); });
+        assert.deepStrictEqual(seen.slice(0, 3), [1, 1, 2], 'order was ' + seen.slice(0, 5));
+        assert.strictEqual(r.cursor, 2);
+        assert.strictEqual(seen.filter(x => x === 2).length, 1, 'event 2 ran more than once');
+    });
+    await t('M19-dead-letter', 'an event that keeps failing is parked in hivedex-failed-events and later events still run', async () => {
+        const seen = [];
+        const r = await pollerCase(async (ev) => { seen.push(ev.event_id); if (ev.event_id === 1) throw new Error('always'); });
+        assert.ok(seen.includes(2), 'event 2 never ran');
+        assert.strictEqual(r.cursor, 2);
+        const parked = await c('hivedex-failed-events').find({}).toArray();
+        assert.strictEqual(parked.length, 1, 'parked ' + parked.length);
+        assert.strictEqual(parked[0].event.event_id, 1);
+    });
+    await t('M19-wait-for-l1', 'an event that cannot be checked because L1 is unreachable is never parked', async () => {
+        const seen = [];
+        const r = await pollerCase(async (ev) => { seen.push(ev.event_id); if (ev.event_id === 1) throw Object.assign(new Error('L1 down'), { retryable: true }); });
+        assert.strictEqual(r.cursor, 0, 'cursor moved past an unchecked event');
+        assert.ok(seen.filter(x => x === 1).length > 5 && !seen.includes(2), 'seen ' + seen.slice(0, 8));
+        assert.strictEqual(await c('hivedex-failed-events').countDocuments({}), 0);
+    });
+    await t('M19-outage-no-exit (static)', 'a HiveDEX outage alone does not exit the process; only a silent poller does', async () => {
+        const src = fs.readFileSync(path.join(WT, 'services/app.js'), 'utf8');
+        assert.ok(!/heAge > 30000\) \{[^}]*process\.exit/.test(src), 'heartbeat still exits after 30s without HiveDEX events');
+        assert.ok(/lastHEPoll/.test(src), 'no separate poller-alive signal');
+    });
+
+    // ───────── M4: a rejected burn is handed back, once ─────────
+    await t('M4-upgrade-wrong-amount', 'a stat-upgrade burn of the wrong amount is refunded once, even if replayed', async () => {
+        await c('players').insertOne(player('bob', { engineering: 3 }));
+        const ev = onChain(scrapBurn('bob', 5, 'terracore_engineering-b1'));
+        await he(ev); await drainHe(); await he(ev); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'bob' })).engineering, 3);
+        const r = refundsTo('bob', 'SCRAP');
+        assert.strictEqual(r.length, 1, 'refunds issued: ' + r.length);
+        assert.strictEqual(String(r[0].amount), '500000000');
+    });
+    await t('M4-upgrade-ok', 'a correct stat-upgrade burn upgrades and refunds nothing', async () => {
+        await c('players').insertOne(player('bob', { defense: 30 }));
+        await he(onChain(scrapBurn('bob', 9, 'terracore_defense-b2'))); await drainHe();
+        assert.strictEqual((await c('players').findOne({ username: 'bob' })).defense, 40);
+        assert.strictEqual(stub.issueCalls.length, 0);
+    });
+    await t('M4-crate-price-moved', 'a crate burn at a stale price is refunded and mints no crate', async () => {
+        await c('players').insertOne(player('bob'));
+        await c('price_feed').insertOne({ date: 'global', price: 1000, scrap_usd: 0.001 });
+        await c('crate-count').insertOne({ supply: 'total', count: 0 });
+        await he(onChain(scrapBurn('bob', 900, 'tm_buy_crate-common-x'))); await drainHe();
+        assert.strictEqual(await c('crates').countDocuments({}), 0);
+        assert.strictEqual(refundsTo('bob', 'SCRAP').length, 1);
+    });
+    await t('M4-crate-ok', 'a crate burn at the right price mints a crate and refunds nothing', async () => {
+        await c('players').insertOne(player('bob'));
+        await c('price_feed').insertOne({ date: 'global', price: 1000, scrap_usd: 0.001 });
+        await c('crate-count').insertOne({ supply: 'total', count: 0 });
+        await he(onChain(scrapBurn('bob', 1000, 'tm_buy_crate-common-y'))); await drainHe();
+        assert.strictEqual(await c('crates').countDocuments({ owner: 'bob' }), 1);
+        assert.strictEqual(stub.issueCalls.length, 0);
+    });
+    await t('M4-quest-rejected', 'a quest-start burn that cannot start a quest is refunded', async () => {
+        await c('players').insertOne(player('bob'));
+        await c('price_feed').insertOne({ date: 'global', quest_cost_multiplier: 1 });
+        await he(onChain(scrapBurn('bob', 542, 'terracore_quest_start-combat-2-q1'))); await wait(500);
+        assert.strictEqual(await c('active-quests').countDocuments({}), 0);
+        assert.strictEqual(refundsTo('bob', 'SCRAP').length, 1);
+    });
+    await t('M4-colony-rejected', 'a colony burn that is rejected is refunded', async () => {
+        await c('players').insertOne(player('bob'));
+        await he(onChain(scrapBurn('bob', 100, 'terracore_colony_found-noSuchPlanet-c1'))); await wait(300);
+        assert.strictEqual(await c('colonies').countDocuments({}), 0);
+        assert.strictEqual(refundsTo('bob', 'SCRAP').length, 1);
+    });
+    await t('M4-reactor-rejected', 'a reactor FLUX burn with no shift to boost is refunded in FLUX', async () => {
+        await c('players').insertOne(player('bob'));
+        await he(onChain(fluxBurn('bob', 2, 'terracore_colony_reactor-terracore-r1'))); await wait(300);
+        const r = refundsTo('bob', 'FLUX');
+        assert.strictEqual(r.length, 1); assert.strictEqual(String(r[0].amount), '200000000');
+    });
+    await t('M4-refund-cap', 'one account gets at most 20 automatic refunds a day; the rest are held for review', async () => {
+        await c('players').insertOne(player('bob', { engineering: 3 }));
+        for (let i = 0; i < 22; i++) await he(onChain(scrapBurn('bob', 5, 'terracore_engineering-cap' + i)));
+        await drainHe();
+        assert.strictEqual(refundsTo('bob', 'SCRAP').length, 20, 'sent ' + refundsTo('bob', 'SCRAP').length);
+        assert.strictEqual(await c('scrap-refunds').countDocuments({ status: 'held' }), 2);
+    });
+
+    // ───────── M7 / H2: FLUX treasury ─────────
+    const fluxSetup = async (liquid, ref = 1.0) => {
+        stub.fluxBalance = liquid; stub.markets = [{ symbol: 'FLUX', last_price_hive: ref, best_ask_hive: ref * 1.1 }];
+        stub.oracle.FLUX = { price: ref, source: 'vwap_24h' };
+        await c('price_feed').insertOne({ date: 'global', flux_price_history: [ref, ref, ref, ref, ref, ref] });
+    };
+    const burned = () => stub.burns.reduce((s, b) => s + Number(b.amount), 0);
+    const listed = () => stub.sellOrders.reduce((s, o) => s + Number(o.sellAmount), 0);
+    const inflow = (from, flux) => he(onChain({ kind: 'token.transferred', actor: from, details: { symbol: 'FLUX', amount: String(BigInt(flux * 1e8)), to: 'terracore', memo: 'terracore_forge-1-x' } }));
+    await t('M7-returned-flux', 'FLUX that came back from unsold orders is listed again without a second burn', async () => {
+        await fluxSetup(100);
+        await cycle.manageFlux({ db });
+        assert.strictEqual(burned(), 0, 'burned ' + burned());
+        assert.ok(Math.abs(listed() - 100) < 0.01, 'listed ' + listed());
+    });
+    await t('M7-new-inflow', '25% of newly received FLUX is burned, once', async () => {
+        await fluxSetup(100);
+        await inflow('carol', 40); await drainHe();
+        await cycle.manageFlux({ db });
+        assert.ok(Math.abs(burned() - 10) < 1e-6, 'burned ' + burned());
+        assert.ok(Math.abs(listed() - 90) < 0.01, 'listed ' + listed());
+        stub.fluxBalance = 90; stub.sellOrders = [];
+        await cycle.manageFlux({ db });
+        assert.ok(Math.abs(burned() - 10) < 1e-6, 'second cycle burned again: ' + burned());
+    });
+    await t('M7-retry', 'a failure after the burn does not burn again on the retry', async () => {
+        await fluxSetup(100);
+        await inflow('carol', 40); await drainHe();
+        let failed = false;
+        stub.sellImpl = async () => { if (!failed) { failed = true; throw new Error('sell order rejected'); } };
+        await cycle.manageFlux({ db });
+        assert.ok(Math.abs(burned() - 10) < 1e-6, 'burned ' + burned());
+    });
+    await t('H2-floor', 'the FLUX ladder is never priced under the hard floor (0.5 HIVE unless configured)', async () => {
+        await fluxSetup(100, 0.2);
+        await cycle.manageFlux({ db });
+        assert.ok(stub.sellOrders.length > 0, 'no orders placed');
+        const min = Math.min(...stub.sellOrders.map(o => Number(o.wantHive) / Number(o.sellAmount)));
+        assert.ok(min >= 0.5, 'lowest rung priced at ' + min + ' HIVE');
+    });
+
+    // ───────── M3: weekly colony pool resumes after an interruption ─────────
+    const weekSetup = async (players) => {
+        await c('colony-weeks').insertOne({ _id: '2026-W50', status: 'open', week_start: 1, week_end: 2, total_scrap_burned: 1000000 });
+        await c('colony-week-entries').insertMany(Array.from({ length: players }, (_, i) => ({ week_id: '2026-W50', username: 'p' + String(i).padStart(4, '0'), planet: 'terracore', score: 10, tickets: 1 })));
+    };
+    const paid = new Map(); // account → number of payout batches that included it
+    const issueMany = (failOn) => async (a) => {
+        const out = [];
+        for (const payload of hd.chunkIssueMany(a)) {
+            issueMany.calls++;
+            if (failOn && failOn(issueMany.calls)) throw new Error(failOn.message);
+            for (const [to] of payload.recipients) paid.set(to, (paid.get(to) || 0) + 1);
+            out.push({ payload, result: { id: 'tx' + issueMany.calls } });
+        }
+        return out;
+    };
+    const settle = (failOn) => cycle.settleColonyWeek({ db, now: 10, _issueManyToken: issueMany(failOn), _getJackpotBlock: async () => ({ num: 1, id: 'blk' }) });
+    const paidTwice = () => [...paid.values()].filter(v => v > 1).length;
+    await t('M3-resume', 'a week whose second payout batch was rejected is finished on the next cycle, nobody paid twice', async () => {
+        paid.clear(); issueMany.calls = 0; await weekSetup(250);
+        await settle(Object.assign((n) => n === 2, { message: 'tx rejected: missing authority' }));
+        assert.strictEqual((await c('colony-weeks').findOne({})).status, 'settling');
+        const afterFirst = paid.size;
+        await settle();
+        const week = await c('colony-weeks').findOne({});
+        assert.strictEqual(week.status, 'settled', 'still ' + week.status);
+        assert.ok(afterFirst > 0 && afterFirst < 250 && paid.size === 250, `paid ${afterFirst} then ${paid.size} of 250`);
+        assert.strictEqual(paidTwice(), 0, 'accounts paid twice');
+        assert.strictEqual(week.payout_trx_ids.length, 2);
+    });
+    await t('M3-uncertain', 'a payout batch that timed out is not sent again; the week is flagged for review', async () => {
+        paid.clear(); issueMany.calls = 0; await weekSetup(250);
+        await settle(Object.assign((n) => n === 2, { message: 'request timed out' }));
+        const sizeAfterFirst = paid.size;
+        await settle(); await settle();
+        const week = await c('colony-weeks').findOne({});
+        assert.strictEqual(paid.size, sizeAfterFirst, 'the uncertain batch was sent again');
+        assert.strictEqual(week.status, 'settling');
+        assert.strictEqual(week.needs_review, true);
+    });
+    await t('M3-interrupted-before-plan', 'a week locked but never planned (process stopped) is settled on the next cycle', async () => {
+        paid.clear(); issueMany.calls = 0; await weekSetup(3);
+        await c('colony-weeks').updateOne({}, { $set: { status: 'settling', settling_started_at: 5, payout_version: 2 } });
+        await settle(); await settle();
+        assert.strictEqual((await c('colony-weeks').findOne({})).status, 'settled');
+        assert.strictEqual(paid.size, 3);
+    });
+    await t('M3-old-stuck-week', 'a week left in settling by the old code (no plan, no marker) is not paid automatically', async () => {
+        paid.clear(); issueMany.calls = 0; await weekSetup(3);
+        await c('colony-weeks').updateOne({}, { $set: { status: 'settling', settling_started_at: 5 } });
+        await settle(); await settle();
+        assert.strictEqual(paid.size, 0);
+    });
+
+    // ───────── M13: dust deposits ─────────
+    await t('M13-dust', 'a stray deposit under 0.010 HIVE is not refunded; 0.010 and up still is', async () => {
+        await nft(xfer('mallory', '0.001 HIVE', 'x'), 'blk', 'dust1', 0);
+        await nft(xfer('mallory', '0.009 HIVE', '{"action":"nope"}'), 'blk', 'dust2', 0);
+        await nft(xfer('alice', '0.010 HIVE', 'x'), 'blk', 'dust3', 0);
+        await wait(300);
+        const q = await c('market-transactions').find({}).toArray();
+        assert.deepStrictEqual(q.map(x => x.username || x.to || x.from), ['alice'], JSON.stringify(q.map(x => [x.username, x.amount])));
     });
 
     // ───────── M18: retired replay script ─────────

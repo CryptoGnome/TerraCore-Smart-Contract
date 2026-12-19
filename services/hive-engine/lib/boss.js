@@ -260,13 +260,13 @@ async function buy_crate(owner, quantity, rarity = 'common') {
     try {
         if (!PURCHASABLE_RARITIES.includes(rarity)) {
             console.log(`[HE] buy_crate: forbidden rarity '${rarity}' for ${owner}`);
-            return true;
+            return 'rejected';
         }
 
         const price = await ctx.db.collection('price_feed').findOne({ date: 'global' });
         if (!price) {
             console.error('[HE] buy_crate: price_feed missing, rejecting purchase for ' + owner);
-            return false;
+            return 'rejected';
         }
 
         let expectedCost;
@@ -275,7 +275,7 @@ async function buy_crate(owner, quantity, rarity = 'common') {
         } else {
             if (!price.scrap_usd || price.scrap_usd <= 0) {
                 console.error(`[HE] buy_crate: scrap_usd invalid (${price.scrap_usd}), cannot price ${rarity} crate for ${owner}`);
-                return false;
+                return 'rejected';
             }
             const usdTarget = price[`${rarity}_crate_usd`] ?? CRATE_USD_DEFAULTS[rarity];
             expectedCost = Math.ceil(usdTarget / price.scrap_usd);
@@ -283,7 +283,7 @@ async function buy_crate(owner, quantity, rarity = 'common') {
 
         if (parseFloat(quantity) !== expectedCost) {
             console.log(`[HE] buy_crate: ${owner} paid ${quantity} SCRAP for ${rarity} crate, expected ${expectedCost}`);
-            return true;
+            return 'rejected';
         }
 
         const count = await ctx.db.collection('crate-count').findOneAndUpdate({ supply: 'total' }, { $inc: { count: 1 } });

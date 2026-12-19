@@ -63,17 +63,17 @@ async function startQuest(username, questType, tier, paidAmount) {
         const priceFeed = await db.collection('price_feed').findOne({ date: 'global' });
         if (!priceFeed) {
             console.log(`[HE] quest-start: price_feed missing, rejecting ${username}`);
-            return false;
+            return 'rejected';
         }
 
         const mapping = QUEST_TYPE_MAP[questType];
         if (!mapping) {
             console.log(`[HE] quest-start: unknown quest type '${questType}' for ${username}`);
-            return false;
+            return 'rejected';
         }
         if (!TIER_BASE_COST[tier]) {
             console.log(`[HE] quest-start: invalid tier ${tier} for ${username}`);
-            return false;
+            return 'rejected';
         }
 
         // Fetch and validate current board
@@ -81,12 +81,12 @@ async function startQuest(username, questType, tier, paidAmount) {
         const todayDate = new Date().toISOString().slice(0, 10);
         if (!board || board.date !== todayDate) {
             console.log(`[HE] quest-start: quest board not current (board=${board ? board.date : 'none'}, today=${todayDate}) for ${username}`);
-            return false;
+            return 'rejected';
         }
         const slot = board.slots.find(s => s.quest_type === questType && s.tier === tier);
         if (!slot) {
             console.log(`[HE] quest-start: no board slot for type=${questType} tier=${tier} for ${username}`);
-            return false;
+            return 'rejected';
         }
 
         // Load template
@@ -94,14 +94,14 @@ async function startQuest(username, questType, tier, paidAmount) {
         const template = await db.collection('quest-templates').findOne({ _id: new ObjectId(String(slot.template_id)) });
         if (!template) {
             console.log(`[HE] quest-start: template ${slot.template_id} not found for ${username}`);
-            return false;
+            return 'rejected';
         }
 
         // Load player
         const player = await db.collection('players').findOne({ username });
         if (!player) {
             console.log(`[HE] quest-start: player ${username} not found`);
-            return false;
+            return 'rejected';
         }
 
         // Level check
@@ -109,7 +109,7 @@ async function startQuest(username, questType, tier, paidAmount) {
         const playerLevel = player.level || 1;
         if (playerLevel < levelReq) {
             console.log(`[HE] quest-start: ${username} level ${playerLevel} < required ${levelReq} for tier ${tier}`);
-            return false;
+            return 'rejected';
         }
 
         // Effective primary stat check (luck/dodge use item-specific thresholds + all-slot sum)
@@ -122,7 +122,7 @@ async function startQuest(username, questType, tier, paidAmount) {
         const statReq = tierStatReq(tier, mapping.primary);
         if (effectivePrimary < statReq) {
             console.log(`[HE] quest-start: ${username} effective ${mapping.primary}=${effectivePrimary.toFixed(2)} < required ${statReq} for tier ${tier}`);
-            return false;
+            return 'rejected';
         }
 
         // Item requirement (Tier 3+)
@@ -132,7 +132,7 @@ async function startQuest(username, questType, tier, paidAmount) {
             const equippedItem = player.items && player.items[mapping.item];
             if (!equippedItem || !equippedItem.item_number) {
                 console.log(`[HE] quest-start: ${username} missing equipped ${mapping.item} for tier ${tier}`);
-                return false;
+                return 'rejected';
             }
         }
 
@@ -145,7 +145,7 @@ async function startQuest(username, questType, tier, paidAmount) {
         });
         if (existingSlotLock) {
             console.log(`[HE] quest-start: ${username} already started ${questType} tier ${tier} today`);
-            return false;
+            return 'rejected';
         }
 
         // SCRAP payment validation (1% slippage tolerance)
@@ -155,7 +155,7 @@ async function startQuest(username, questType, tier, paidAmount) {
         const paid = parseFloat(paidAmount);
         if (paid < minAccepted) {
             console.log(`[HE] quest-start: ${username} paid ${paid} SCRAP for tier ${tier}, expected >=${minAccepted} (base=${TIER_BASE_COST[tier]} × ${multiplier.toFixed(4)})`);
-            return false;
+            return 'rejected';
         }
 
         // Snapshot item data at start time

@@ -4,6 +4,20 @@ const { engineering, defense, damage, contribute } = require('./upgrades');
 const { bossFight: _bossFight, buy_crate, issue: _issue } = require('./boss');
 const { upgradeItem } = require('./items');
 const { storeHash, checkHash } = require('./hashes');
+const { refundScrap } = require('./refunds');
+const { toRawAmount } = require('../../../shared/hivedex');
+
+// Records the outcome of a queued burn. A burn that bought nothing ('rejected': wrong amount, price
+// moved, unknown player) is handed back once and stored with amount 0 so daily stats don't count it.
+async function settle(tx, result, what) {
+    const key = tx.dedupKey || tx.hash;
+    if (result === 'rejected') {
+        await storeHash(tx.hash, tx.username, 0, key);
+        await refundScrap(tx.username, toRawAmount(tx.quantity, 8), `${what} was not accepted`, key);
+    } else if (result) {
+        await storeHash(tx.hash, tx.username, tx.quantity, key);
+    }
+}
 
 async function sendTransaction(username, quantity, type, hash, trxId) {
     try {
@@ -48,27 +62,22 @@ async function sendTransactions() {
             const tx = transactions[i];
 
             if (tx.type == 'engineering') {
-                const result = await engineering(tx.username, tx.quantity);
-                if (result) await storeHash(tx.hash, tx.username, tx.quantity, tx.dedupKey || tx.hash);
+                await settle(tx, await engineering(tx.username, tx.quantity), 'Engineering upgrade');
                 await collection.deleteOne({ _id: tx._id });
             } else if (tx.type == 'contribute') {
-                const result = await contribute(tx.username, tx.quantity);
-                if (result) await storeHash(tx.hash, tx.username, tx.quantity, tx.dedupKey || tx.hash);
+                await settle(tx, await contribute(tx.username, tx.quantity), 'Contribution');
                 await collection.deleteOne({ _id: tx._id });
             } else if (tx.type == 'defense') {
-                const result = await defense(tx.username, tx.quantity);
-                if (result) await storeHash(tx.hash, tx.username, tx.quantity, tx.dedupKey || tx.hash);
+                await settle(tx, await defense(tx.username, tx.quantity), 'Defense upgrade');
                 await collection.deleteOne({ _id: tx._id });
             } else if (tx.type == 'damage') {
-                const result = await damage(tx.username, tx.quantity);
-                if (result) await storeHash(tx.hash, tx.username, tx.quantity, tx.dedupKey || tx.hash);
+                await settle(tx, await damage(tx.username, tx.quantity), 'Damage upgrade');
                 await collection.deleteOne({ _id: tx._id });
             } else if (tx.type == 'buy_crate') {
                 const memoParts = tx.hash.split('-');
                 const VALID_RARITIES = ['common', 'uncommon', 'rare', 'epic', 'legendary'];
                 const rarity = VALID_RARITIES.includes(memoParts[1]) ? memoParts[1] : 'common';
-                const result = await buy_crate(tx.username, tx.quantity, rarity);
-                if (result) await storeHash(tx.hash, tx.username, tx.quantity, tx.dedupKey || tx.hash);
+                await settle(tx, await buy_crate(tx.username, tx.quantity, rarity), 'Crate purchase');
                 await collection.deleteOne({ _id: tx._id });
             } else if (tx.type == 'forge') {
                 const item_number = tx.hash.split('-')[1];
