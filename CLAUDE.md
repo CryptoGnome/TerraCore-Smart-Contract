@@ -76,6 +76,7 @@ This is a **monorepo running as a single PM2 process** (`tc-terracore`). One Hiv
 
 | Service | Entry | Handles |
 |---------|-------|---------|
+| `services/smart-contract/` | `lib/citizenship.js` | Creates players for citizenship paid on another chain (database poll, every 5 s) and pays their referrers once @terracore has the HIVE (every minute) |
 | `services/smart-contract/` | `lib/handlers.js` | Registration, battles, quests, claims (Hive L1) |
 | `services/nft/` | `lib/handlers.js` | Marketplace, crates, equip, salvage, consumables (Hive L1) |
 | `services/hive-engine/` | `lib/handlers.js` | Upgrades, boss fights, crate buys, forges, quests (HE stream) |
@@ -114,6 +115,8 @@ Each service has its own `context.js` (db, client, wif, webhooks). The unified `
 | `quest-log` | Quest action audit log |
 | `battle_logs` | Combat records including seeds, rolls, stolen scrap |
 | `registrations` | Player registration records |
+| `citizenship_orders` | Citizenship paid on another chain (USDC, USDT, USDG, SOL). The API writes `open` and `paid`; this process turns `paid` into `registered` or `already_citizen`. `referral.status`: `owed` until @terracore has the HIVE (the revenue sweep leaves that amount alone), then `sending`, `sent` |
+| `citizenship_payments` | Transfers the API found on the other chains |
 | `claims` | Token claim tracking |
 | `transactions` | SC pending transaction queue |
 | `he-transactions` | HE pending transaction queue |
@@ -143,6 +146,12 @@ Nothing here is retried automatically; each needs a person to look (added 2026-1
 - `colony-weeks` with `needs_review: true`: a payout batch timed out, so it is unknown whether it reached the chain.
   Check HiveDEX for `colony_pool_<week>` issues to the batch's recipients, then set that batch's status in
   `payout_plan.chunks` to `sent` or `pending`; the next cycle finishes the week.
+- Error code `SC_CITIZENSHIP_REVIEW` (reported to Discord once): a payment on another chain that matches no open order
+  (`citizenship_payments`, `status: 'review'`), or an order paid by someone who already was a citizen
+  (`citizenship_orders`, `status: 'already_citizen'`). List both with the API's `GET /citizenship/admin/review`; give a
+  payment to a player with `POST /citizenship/admin/assign` `{ paymentId, username }`, or refund it by hand from the wallet.
+  Also a referral reward whose transfer failed (`referral.status: 'sending'`): check on Hive whether it arrived, then set
+  it to `sent` or back to `owed`.
 - Error code `HE_EVENT_NOT_ON_L1`: a HiveDEX node reported an event that does not match the signed Hive operation.
   Nothing was granted. More than an isolated case means a node is lying or broken.
 

@@ -12,6 +12,25 @@ async function payReferrer(referrer, username, amount) {
     }
 }
 
+/** Creates the commander and pays the referrer (not without a `referrer_fee`). Throws when the player exists (unique index) or the database fails. */
+async function createPlayer(username, referrer, referrer_fee, extra = {}) {
+    await ctx.db.collection('players').insertOne({ username: username, favor: 0, scrap: 1, health: 10, damage: 10, defense: 10, engineering: 1, cooldown: Date.now(), minerate: 0.0001, attacks: 3, lastregen: Date.now(), claims: 3, lastclaim: Date.now(), registrationTime: Date.now(), lastBattle: Date.now(), stats: { damage: 10, defense: 10, engineering: 1, dodge: 0, crit: 0, luck: 0 }, consumables: { protection: 0, protection_times: [], focus: 0 }, hiveEngineStake: 0, items: {}, ...extra });
+    console.log('New User ' + username + ' now registered');
+
+    const bulkOps = [
+        { updateOne: { filter: { date: 'global' }, update: { $inc: { players: 1 } } } },
+        { updateOne: { filter: { date: new Date().toISOString().slice(0, 10) }, update: { $inc: { players: 1 } }, upsert: true } }
+    ];
+    await ctx.db.collection('stats').bulkWrite(bulkOps);
+
+    if (referrer != 'terracore' && referrer != username && referrer !== undefined) {
+        webhook2('A New Citizen of Terracore has Registered', username + ' was invited by ' + referrer, 0x00ff00);
+        if (referrer_fee) await payReferrer(referrer, username, referrer_fee);
+    } else {
+        webhook2('A New Citizen of Terracore has Registered', username, 0x00ff00);
+    }
+}
+
 async function register(username, referrer, amount) {
     try {
         let registration_fee_query = await ctx.db.collection('price_feed').findOne({ date: 'global' });
@@ -36,21 +55,7 @@ async function register(username, referrer, amount) {
             return false;
         }
 
-        await collection.insertOne({ username: username, favor: 0, scrap: 1, health: 10, damage: 10, defense: 10, engineering: 1, cooldown: Date.now(), minerate: 0.0001, attacks: 3, lastregen: Date.now(), claims: 3, lastclaim: Date.now(), registrationTime: Date.now(), lastBattle: Date.now(), stats: { damage: 10, defense: 10, engineering: 1, dodge: 0, crit: 0, luck: 0 }, consumables: { protection: 0, protection_times: [], focus: 0 }, hiveEngineStake: 0, items: {} });
-        console.log('New User ' + username + ' now registered');
-
-        const bulkOps = [
-            { updateOne: { filter: { date: 'global' }, update: { $inc: { players: 1 } } } },
-            { updateOne: { filter: { date: new Date().toISOString().slice(0, 10) }, update: { $inc: { players: 1 } }, upsert: true } }
-        ];
-        await ctx.db.collection('stats').bulkWrite(bulkOps);
-
-        if (referrer != 'terracore' && referrer != username && referrer !== undefined) {
-            webhook2('A New Citizen of Terracore has Registered', username + ' was invited by ' + referrer, 0x00ff00);
-            await payReferrer(referrer, username, referrer_fee);
-        } else {
-            webhook2('A New Citizen of Terracore has Registered', username, 0x00ff00);
-        }
+        await createPlayer(username, referrer, referrer_fee);
         return true;
     } catch (err) {
         if (err instanceof MongoTopologyClosedError) {
@@ -79,4 +84,4 @@ async function storeRegistration(hash, username) {
     }
 }
 
-module.exports = { payReferrer, register, storeRegistration };
+module.exports = { payReferrer, createPlayer, register, storeRegistration };

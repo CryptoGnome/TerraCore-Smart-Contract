@@ -20,6 +20,7 @@ const { handleHiveDexEvent: heHandleOp } = require('./hive-engine/lib/handlers')
 
 // Queue processors
 const { checkTransactions: scCheckTx }  = require('./smart-contract/lib/queue');
+const { checkCitizenshipOrders, checkOwedReferrals } = require('./smart-contract/lib/citizenship');
 const { checkTransactions: nftCheckTx } = require('./nft/lib/queue');
 const { checkTransactions: heCheckTx }  = require('./hive-engine/lib/queue');
 
@@ -247,6 +248,8 @@ async function main() {
     scCheckTx();
     nftCheckTx();
     heCheckTx();
+    checkCitizenshipOrders();
+    checkOwedReferrals();
 
     // Start Hive L1 stream (SC + NFT share one websocket)
     startL1Stream();
