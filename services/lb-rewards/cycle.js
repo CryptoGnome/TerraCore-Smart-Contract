@@ -254,7 +254,10 @@ async function distributeRevenue() {
     return await retryWithBackoff(async () => {
         await ensureMongoConnection();
         const rawReserve = Number(process.env.REVENUE_RESERVE_HIVE || 10);
-        const reserveHive = Number.isFinite(rawReserve) && rawReserve >= 0 ? rawReserve : 10;
+        // Referral rewards for citizenship paid on another chain wait for HIVE (smart-contract/lib/citizenship.js).
+        const owed = await ctx.client.db('terracore').collection('citizenship_orders').find({ 'referral.status': 'owed' }).toArray();
+        const reserveHive = (Number.isFinite(rawReserve) && rawReserve >= 0 ? rawReserve : 10) +
+            owed.reduce((sum, order) => sum + parseFloat(order.referral.amount), 0);
         const rawSlip = Number(process.env.SCRAP_BUYBACK_MAX_SLIPPAGE_PCT || 15);
         const maxSlippagePct = Number.isFinite(rawSlip) && rawSlip > 0 ? rawSlip : 15;
 

@@ -29,6 +29,7 @@ const CODES = {
     SC_QUEST_PROGRESS_FAIL:    { description: 'progressQuest() threw an unexpected error', severity: SEVERITY.ERROR },
     SC_QUEST_COMPLETE_FAIL:    { description: 'completeQuest() threw an unexpected error', severity: SEVERITY.ERROR },
     SC_QUEUE_TX_FAIL:          { description: 'sendTransactions() loop threw unexpectedly', severity: SEVERITY.ERROR },
+    SC_CITIZENSHIP_REVIEW:     { description: 'Citizenship payment from another chain needs a person',  severity: SEVERITY.ERROR },
     SC_REGISTER_FAIL:          { description: 'register() threw an unexpected error',      severity: SEVERITY.ERROR },
 
     // Hive Engine service

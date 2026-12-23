@@ -1,7 +1,7 @@
 /* Failure cases for the 2026-12-18 audit fixes (smart contract), both rounds.
  * Usage: node tests/audit-fixes.check.js [checkout path] [mongo url]
  * Needs a throwaway MongoDB: podman run -d --rm --name tc-audit-sc-mongo -p 127.0.0.1:27517:27017 docker.io/library/mongo:7
- * It wipes the database tc_audit_sc_check on that server. Never point it at a real database.
+ * It wipes the database tc_audit_sc_check on that server, and terracore.citizenship_orders. Never point it at a real database.
  * Runs the real handler code against a throwaway MongoDB. Chain broadcasts are stubbed.
  * Each case states what MUST be true. Exit code 1 if any case fails. */
 const path = require('path');
@@ -462,6 +462,19 @@ async function main() {
         await cycle.distributeRevenue();
         assert.strictEqual(stub.sweepCalls.length, 1);
         assert.ok(Number(stub.sweepCalls[0].maxHiveAmount) <= 100, 'budget=' + stub.sweepCalls[0].maxHiveAmount);
+    });
+    await t('H1-owed-referrals', 'the sweep leaves HIVE owed to referrers alone', async () => {
+        hiveStub.hiveBalance = '100.000 HIVE'; scrapMkt({ last_price_hive: 0.00006, best_ask_hive: 0.00006 });
+        stub.oracle.SCRAP = { price: 0.00006, source: 'vwap_24h' };
+        const orders = client.db('terracore').collection('citizenship_orders'); // the sweep names its database itself
+        await orders.insertMany([
+            { referral: { amount: '66.000 HIVE', status: 'owed' } }, { referral: { amount: '50.000 HIVE', status: 'sent' } }, { status: 'open' },
+        ]);
+        await cycle.distributeRevenue();
+        await orders.drop();
+        assert.strictEqual(stub.sweepCalls.length, 1);
+        const budget = stub.sweepCalls[0].maxHiveAmount;
+        assert.strictEqual(budget, '12.000', 'budget=' + budget); // half of 100 - 10 reserve - 66 owed
     });
     await t('H1-fill-clamp', 'a claim event reporting more HIVE than planned is not paid', async () => {
         const sent = [];
