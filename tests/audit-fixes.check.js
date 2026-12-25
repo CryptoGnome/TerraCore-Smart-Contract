@@ -239,6 +239,51 @@ async function main() {
         assert.ok(s.amount >= 0 && s.market.amount >= 0, 'negative balance');
         assert.strictEqual(await c('market-transactions').countDocuments({ type: /^Refund/ }), 1, 'loser must be refunded');
     });
+    // Relic drops are fractional (quest and boss rewards), so nearly every relic stack and listing is too.
+    // Potions and cores only exist in whole units.
+    const buyStack = (from, paid, type, amount, trx) => nft(xfer(from, paid, { action: 'tm_purchase-x', type, seller: 'sam', buyer: from, amount }), 'blk', trx, 0);
+    await t('C2-relic-fraction-full', 'buying a whole fractional relic listing succeeds and closes it, also under 1 unit', async () => {
+        const buys = [[4.93, '0.021 HIVE', '0.104 HIVE'], [7.399999999999999, '0.350 HIVE', '2.590 HIVE'], [0.64, '0.100 HIVE', '0.064 HIVE']];
+        for (const [qty, price, paid] of buys) {
+            await wipe();
+            await c('relics').insertOne(relic('sam', qty, qty, price));
+            await buyStack('bob', paid, 'common_relics', qty, 'trx-' + qty);
+            const s = await c('relics').findOne({ username: 'sam' });
+            assert.strictEqual((await c('relics').findOne({ username: 'bob' }) || {}).amount, qty, `buyer not credited ${qty}`);
+            assert.strictEqual(s.amount, 0); assert.strictEqual(s.market.amount, 0); assert.strictEqual(s.market.listed, false);
+            assert.strictEqual(await c('market-transactions').countDocuments({ type: /^Refund/ }), 0, 'buyer refunded');
+            assert.strictEqual(await c('market-transactions').countDocuments({ username: 'sam' }), 1, 'seller not paid');
+        }
+    });
+    await t('C2-relic-fraction-partial', 'buying part of a fractional relic listing leaves the rest listed', async () => {
+        await c('relics').insertOne(relic('sam', 8.5, 5.37));
+        await buyStack('bob', '1.970 HIVE', 'common_relics', 1.97, 'trx1');
+        const s = await c('relics').findOne({ username: 'sam' }), b = await c('relics').findOne({ username: 'bob' }) || {};
+        assert.strictEqual(b.amount, 1.97);
+        assert.ok(Math.abs(s.amount - 6.53) < 1e-9 && Math.abs(s.market.amount - 3.4) < 1e-9 && s.market.listed === true, JSON.stringify(s));
+        const rows = await c('market-transactions').find({}).toArray();
+        assert.deepStrictEqual(rows.map(r => r.username).sort(), ['sam', 'terracore']);
+    });
+    await t('C2-relic-bad-amounts', 'zero, negative, non-numeric, underpaid and oversized relic buys are refunded and move nothing', async () => {
+        await c('relics').insertOne(relic('sam', 5.5, 5.5));
+        const bad = [0, -2.5, '-2.5', 'abc', 'Infinity', null, { $gt: 0 }, 1.5, 5.51];
+        for (let i = 0; i < bad.length; i++) await buyStack('bob', bad[i] === 1.5 ? '1.499 HIVE' : '9.000 HIVE', 'common_relics', bad[i], 'trx' + i);
+        const s = await c('relics').findOne({ username: 'sam' });
+        assert.ok(s.amount === 5.5 && s.market.amount === 5.5, 'seller stack changed: ' + s.amount);
+        assert.strictEqual(await c('relics').countDocuments({ username: 'bob' }), 0, 'buyer credited');
+        assert.strictEqual(await c('market-transactions').countDocuments({ username: 'bob', type: /^Refund/ }), bad.length);
+    });
+    await t('C2-whole-unit-stacks', 'potions and cores still sell in whole units only', async () => {
+        for (const [col, type] of [['consumables', 'attack_consumable'], ['cores', 'dune_core']]) {
+            await wipe();
+            await c(col).insertOne({ ...relic('sam', 5, 5), type });
+            await buyStack('crypt0gnome', '2.000 HIVE', type, 1.5, 'trx1');
+            assert.strictEqual((await c(col).findOne({ username: 'sam' })).amount, 5, `${type}: fraction was sold`);
+            assert.strictEqual(await c('market-transactions').countDocuments({ username: 'crypt0gnome', type: /^Refund/ }), 1, `${type}: not refunded`);
+            await buyStack('crypt0gnome', '2.000 HIVE', type, 2, 'trx2');
+            assert.strictEqual((await c(col).findOne({ username: 'crypt0gnome' }) || {}).amount, 2, `${type}: whole purchase failed`);
+        }
+    });
     await t('C2-hbd-payment', 'paying an item priced in HIVE with HBD is refunded in HBD', async () => {
         await c('items').insertOne(item(20, 'sam', { market: { listed: true, price: '1.000 HIVE', seller: 'sam', created: 1 } }));
         await nft(xfer('bob', '1.000 HBD', { action: 'tm_purchase-x', type: 'items', item_number: '20', buyer: 'bob', seller: 'sam' }), 'blk', 'trx1', 0);

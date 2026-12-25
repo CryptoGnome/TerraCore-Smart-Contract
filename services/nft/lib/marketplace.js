@@ -351,8 +351,11 @@ async function purchaseItem(memo, price, buyer) {
             // slips past the comparison guards below and INFLATES the seller's balance via the
             // `$inc: { amount: -memo.amount }` debit — a value-minting exploit. Coerce once, then use
             // the sanitized number everywhere downstream.
+            // Relics drop in fractions, so nearly every relic listing is fractional and must stay
+            // buyable; consumables and cores only exist in whole units.
             const qty = Number(memo.amount);
-            if (!Number.isFinite(qty) || qty <= 0 || !Number.isInteger(qty)) {
+            const wholeUnitsOnly = collectionName !== 'relics';
+            if (!Number.isFinite(qty) || qty <= 0 || (wholeUnitsOnly && !Number.isInteger(qty))) {
                 refundReason = `Invalid ${collectionName} purchase amount`;
                 await refundBuyer(refundReason);
                 return;
